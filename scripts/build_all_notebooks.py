@@ -5842,6 +5842,3017 @@ plt.show()
     build_and_execute_notebook(ROOT / "notebooks" / "09-scalable-coupled-multiclass.ipynb", cells)
 
 
+def build_notebook_10() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 10: Extended 2D-Slice Geometric Losses — Bures–Wasserstein, Grassmannian Gauss Map & Plücker Bivector
+
+## Research Objective
+In Notebook 05, we compared coordinate Cross-Entropy against three scalar differential-geometric losses (**Gaussian Curvature**, **Volume-Element**, and **Metric Anisotropy**). While effective on binary tasks, exact full-space curvature requires costly 3rd-order autodiff ($\nabla_\theta \partial_x^2 z$), and 1D scalar bands impose an artificial linear ordering on multiclass problems ($C \ge 3$).
+
+Here we benchmark **five efficient $\le$ 2nd-order geometric classification losses** built on a unified **canonical 2D tangent slice** $Q_0 = [q_1, q_2] \in \mathbb{R}^{d_0 \times 2}$ (keeping spatial cost strictly $O(1)$ in input dimension $d_0$) with a global **`USE_FD` toggle** switching between **1st-order `3N` Finite Differences (`use_fd=True`)** and **exact 2nd-order 2D-slice `jacfwd` AD (`use_fd=False`)**:
+
+1. **Cross-Entropy Baseline (`CE`)**: Standard coordinate-level softmax supervision (`argmax_c z_c(x)`).
+2. **Volume-Element Loss (`volume_contrastive_loss`)**: 1D scalar bands on $\log\sqrt{\det g_{\text{slice}}(x)}$ over the Euclidean 2D-slice pullback metric $g_{\text{slice}} = J_Q^T J_Q + \varepsilon I_2$.
+3. **Metric Anisotropy Loss (`anisotropy_margin_loss`)**: 1D scalar bands on $\log(\tilde{g}_{11}/\tilde{g}_{22})$ over the graph 2D-slice metric $\tilde{g} = I_2 + J_Q^T J_Q$.
+4. **Bures–Wasserstein SPD Loss (`bures_wasserstein_loss`)**: Closed-form optimal-transport geodesic distance $d_{\mathrm{BW}}^2(g_{\text{slice}}, G^*_c) = \mathrm{Tr}(g) + \mathrm{Tr}(G^*_c) - 2\sqrt{\mathrm{Tr}(g G^*_c) + 2\sqrt{\det g \det G^*_c}}$ on $\mathrm{Sym}^+_2$—smooth all the way to singular rank-1 metrics ($\det g = 0$) with no graph shift needed.
+5. **Grassmannian Gauss Map Loss (`grassmann_gauss_map_loss`)**: Orthonormalizes the pushed-forward 2-frame $U(x) = F(x) g(x)^{-1/2} \in \mathrm{Gr}(2, m)$ via a closed-form Cayley–Hamilton inverse square root and minimizes squared chordal distance $d_{\mathrm{chord}}^2 = 2 - \|U(x)^T U^*_c\|_F^2$.
+6. **Plücker Bivector Loss (`plucker_bivector_loss`)**: Classifies via the exact oriented bivector cosine $\cos\Theta_{\mathrm{or}}(x, c) = \det(F(x)^T F^*_c) / (\sqrt{\det g(x)}\sqrt{\det g^*_c})$ using the **Cauchy–Binet identity** (never materializing $O(m^2)$ exterior wedge tensors).
+
+### Setup, Canonical 2D Slice & `USE_FD` Consistency Check
+The setup cell loads `config.yaml`, constructs the canonical 2D slice `FRAME_2D`, exposes the `USE_FD` toggle (`True` = 1st-order FD, `False` = exact 2nd-order 2D-slice AD), and verifies numerical agreement between both backends.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import sys
+import time
+from pathlib import Path
+import yaml
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+with open(PROJECT_ROOT / "config.yaml", "r") as f:
+    CFG = yaml.safe_load(f)
+
+DATASET_NAME = CFG["dataset"]["name"]
+N_CLASSES = CFG["dataset"].get("n_classes", 2)
+DATASET_PARAMS = dict(CFG["dataset"].get("params", {}))
+LAYER_DIMS = list(CFG["model"]["layer_dims"])
+HIDDEN_ACTIVATION = CFG["model"].get("hidden_activation", "tanh")
+OUTPUT_ACTIVATION = CFG["model"].get("output_activation", "identity")
+
+# Global toggle: True -> 1st-order 3N Finite Differences; False -> exact 2nd-order 2D-slice jacfwd AD
+USE_FD = True
+FD_STEP = 1e-3
+GRAPH_EMBED = "auto"  # 'auto' lifts d_L <= 2 to [I_2; J_Q] in R^{4x2} and uses ambient R^{d_L x 2} when d_L >= 3
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.func import functional_call, jacrev, vmap
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, TwoSlopeNorm
+
+from diffgeom.geometry import (
+    MoonsMLP,
+    get_synthetic_dataset,
+    make_evaluation_grid,
+    compute_canonical_2frame,
+    compute_2d_slice_jacobian,
+    compute_2d_slice_metric,
+    compute_metric_spectrum,
+    volume_contrastive_loss,
+    anisotropy_margin_loss,
+    scalar_geometric_predict,
+    build_bures_wasserstein_prototypes,
+    compute_bures_wasserstein_dist_sq,
+    bures_wasserstein_loss,
+    bures_wasserstein_predict,
+    build_grassmann_prototypes,
+    compute_gauss_map_frame,
+    compute_grassmann_chordal_dist_sq,
+    grassmann_gauss_map_loss,
+    grassmann_gauss_map_predict,
+    build_plucker_prototypes,
+    compute_plucker_bivector_cos,
+    plucker_bivector_loss,
+    plucker_bivector_predict,
+)
+
+CLASS_COLORS = [
+    "#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e",
+    "#17becf", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22",
+]
+
+X_train, y_train, X_test, y_test = get_synthetic_dataset(
+    dataset_name=DATASET_NAME,
+    n_classes=N_CLASSES,
+    input_dim=LAYER_DIMS[0],
+    **DATASET_PARAMS,
+)
+N_CLASSES = max(N_CLASSES, int(max(y_train.max().item(), y_test.max().item())) + 1)
+CE_LAYER_DIMS = [*LAYER_DIMS[:-1], max(LAYER_DIMS[-1], N_CLASSES)]
+FRAME_2D = compute_canonical_2frame(X_train)
+
+# Build 2D visualization grid (embedded along the canonical 2D PCA slice if d_0 > 2)
+if X_train.shape[1] == 2:
+    xx, yy, grid_pts = make_evaluation_grid(X_train, n_grid=34, padding=0.45)
+    X_test_2d = X_test.detach().cpu().numpy()
+else:
+    x_mean = X_train.mean(dim=0, keepdim=True)
+    proj_tr = (X_train - x_mean) @ FRAME_2D
+    xx, yy, grid_2d = make_evaluation_grid(proj_tr, n_grid=34, padding=0.45)
+    grid_pts = x_mean + grid_2d @ FRAME_2D.T
+    X_test_2d = ((X_test - x_mean) @ FRAME_2D).detach().cpu().numpy()
+
+# Build shared prototypes for the three new manifold losses
+PROTOS_BW = build_bures_wasserstein_prototypes(N_CLASSES, metric_mode="euclidean")
+PROTOS_GRASS = build_grassmann_prototypes(N_CLASSES, output_dim=LAYER_DIMS[-1], graph_embed=GRAPH_EMBED, seed=0)
+PROTOS_PLUCKER = build_plucker_prototypes(N_CLASSES, output_dim=LAYER_DIMS[-1], graph_embed=GRAPH_EMBED, seed=0)
+
+# Quick numerical check: USE_FD=True vs USE_FD=False on identical weights
+probe = MoonsMLP(layer_dims=LAYER_DIMS, activation=HIDDEN_ACTIVATION, output_activation=OUTPUT_ACTIVATION, seed=7)
+g_fd_chk = compute_2d_slice_metric(probe, X_train[:32], frame_2d=FRAME_2D, metric_mode="euclidean", use_fd=True, h=FD_STEP)
+g_ad_chk = compute_2d_slice_metric(probe, X_train[:32], frame_2d=FRAME_2D, metric_mode="euclidean", use_fd=False)
+l_bw_fd, _ = bures_wasserstein_loss(probe, X_train[:32], y_train[:32], PROTOS_BW, frame_2d=FRAME_2D, use_fd=True, h=FD_STEP)
+l_bw_ad, _ = bures_wasserstein_loss(probe, X_train[:32], y_train[:32], PROTOS_BW, frame_2d=FRAME_2D, use_fd=False)
+l_gr_fd, _ = grassmann_gauss_map_loss(probe, X_train[:32], y_train[:32], PROTOS_GRASS, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=True, h=FD_STEP)
+l_gr_ad, _ = grassmann_gauss_map_loss(probe, X_train[:32], y_train[:32], PROTOS_GRASS, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=False)
+l_pl_fd, _ = plucker_bivector_loss(probe, X_train[:32], y_train[:32], PROTOS_PLUCKER, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=True, h=FD_STEP)
+l_pl_ad, _ = plucker_bivector_loss(probe, X_train[:32], y_train[:32], PROTOS_PLUCKER, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=False)
+
+print(
+    f"Dataset: {DATASET_NAME} (C={N_CLASSES}, d_0={LAYER_DIMS[0]}) | Train: {tuple(X_train.shape)}, Test: {tuple(X_test.shape)}\n"
+    f"Geom MLP: {LAYER_DIMS} (P={sum(p.numel() for p in probe.parameters())}) | CE MLP: {CE_LAYER_DIMS} | "
+    f"hidden={HIDDEN_ACTIVATION}, out={OUTPUT_ACTIVATION} | USE_FD={USE_FD} (h={FD_STEP})\n"
+    f"Prototype shapes -> BW: {tuple(PROTOS_BW.shape)}, Grassmann: {tuple(PROTOS_GRASS.shape)}, Plucker: {tuple(PROTOS_PLUCKER.shape)}\n"
+    f"FD vs. Exact 2D-Slice AD max diff -> |g_fd - g_ad|={float((g_fd_chk - g_ad_chk).abs().max().detach()):.2e} | "
+    f"|L_BW|={abs(l_bw_fd.item() - l_bw_ad.item()):.2e} | "
+    f"|L_Grass|={abs(l_gr_fd.item() - l_gr_ad.item()):.2e} | "
+    f"|L_Plucker|={abs(l_pl_fd.item() - l_pl_ad.item()):.2e}"
+)
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Training the Six Paradigms (Cross-Entropy vs. Five Efficient 2D-Slice Geometric Objectives)
+
+### What This Experiment Does
+We train six identically initialized MLPs (`seed = 7`) using `Adam` (`lr = 0.02`) under the active `USE_FD` setting:
+1. **`m_ce` (`Cross-Entropy Baseline`)**: Standard coordinate-logit supervision (`argmax_c z_c(x)`).
+2. **`m_vol` (`Volume-Element Loss`)**: 2D-slice log area element $\log\sqrt{\det g_{\text{slice}}(x)}$ partitioned into $C$ ordered bands.
+3. **`m_aniso` (`Metric Anisotropy Loss`)**: 2D-slice directional stretch $\log(\tilde{g}_{11}/\tilde{g}_{22})$ partitioned into $C$ ordered bands.
+4. **`m_bw` (`Bures–Wasserstein SPD Loss`)**: Optimal-transport geodesic Voronoi classification on $\mathrm{Sym}^+_2$ directly over raw Euclidean $g_{\text{slice}}$.
+5. **`m_grass` (`Grassmannian Gauss Map Loss`)**: Unoriented 2-plane chordal Voronoi classification on $\mathrm{Gr}(2, m)$.
+6. **`m_plucker` (`Plücker Bivector Loss`)**: Oriented 2-bivector Cauchy–Binet cosine classification on $\Lambda^2 \mathbb{R}^m$.
+
+### How to Interpret the Summary Table & Convergence Plots
+- **Summary Table**: Compare held-out test accuracy and wall-clock training time across all six models. With `USE_FD = True`, all five purely geometric objectives run at **1st-order autodiff cost** (`3N` forward evaluations)—often faster than or comparable to `Cross-Entropy`—while the three new multi-DOF manifold losses (**Bures–Wasserstein**, **Grassmannian**, **Plücker**) eliminate 1D band ordering and routinely match or outperform `Cross-Entropy` on multiclass problems.
+- **Left & Right Convergence Curves**: Show smooth training loss descent (log scale) and rapid test accuracy ascent across epochs without gradient clipping.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+vol_margin = 0.60 if N_CLASSES == 2 else max(0.25, 1.50 / N_CLASSES)
+aniso_margin = 0.45 if N_CLASSES == 2 else max(0.25, 1.50 / N_CLASSES)
+vol_iso_reg = 0.02 if N_CLASSES == 2 else 0.005
+aniso_vol_reg = 0.05 if N_CLASSES == 2 else 0.01
+grass_temp = 4.0 if (LAYER_DIMS[-1] >= 2 * N_CLASSES or N_CLASSES == 2) else 6.0
+plucker_temp = 4.0
+
+n_epochs = 140 if N_CLASSES == 2 else 180
+L = len(LAYER_DIMS) - 1
+
+def evaluate_model_preds(kind: str, mdl: MoonsMLP, X_in: torch.Tensor, use_fd_flag: bool = USE_FD) -> torch.Tensor:
+    with torch.no_grad():
+        if kind == "ce":
+            return mdl(X_in).argmax(dim=-1)
+        if kind == "vol":
+            g = compute_2d_slice_metric(mdl, X_in, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=use_fd_flag, h=FD_STEP)
+            lv = 0.5 * torch.log(torch.clamp(torch.linalg.det(g), min=1e-8))
+            return scalar_geometric_predict(lv, n_classes=N_CLASSES, margin=vol_margin)
+        if kind == "aniso":
+            g = compute_2d_slice_metric(mdl, X_in, frame_2d=FRAME_2D, metric_mode="graph", use_fd=use_fd_flag, h=FD_STEP)
+            lr_ = torch.log(torch.clamp(g[:, 0, 0], min=1e-8) / torch.clamp(g[:, 1, 1], min=1e-8))
+            return scalar_geometric_predict(lr_, n_classes=N_CLASSES, margin=aniso_margin)
+        if kind == "bw":
+            return bures_wasserstein_predict(mdl, X_in, PROTOS_BW, frame_2d=FRAME_2D, metric_mode="euclidean", use_fd=use_fd_flag, h=FD_STEP)
+        if kind == "grass":
+            return grassmann_gauss_map_predict(mdl, X_in, PROTOS_GRASS, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=use_fd_flag, h=FD_STEP)
+        if kind == "plucker":
+            return plucker_bivector_predict(mdl, X_in, PROTOS_PLUCKER, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=use_fd_flag, h=FD_STEP)
+        raise ValueError(kind)
+
+def compute_training_loss(kind: str, mdl: MoonsMLP, X_in: torch.Tensor, y_in: torch.Tensor, use_fd_flag: bool = USE_FD) -> torch.Tensor:
+    if kind == "ce":
+        return nn.CrossEntropyLoss()(mdl(X_in), y_in)
+    if kind == "vol":
+        g = compute_2d_slice_metric(mdl, X_in, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=use_fd_flag, h=FD_STEP)
+        return volume_contrastive_loss(g, y_in, margin=vol_margin, lambda_iso=vol_iso_reg, n_classes=N_CLASSES)[0]
+    if kind == "aniso":
+        g = compute_2d_slice_metric(mdl, X_in, frame_2d=FRAME_2D, metric_mode="graph", use_fd=use_fd_flag, h=FD_STEP)
+        return anisotropy_margin_loss(g, y_in, margin=aniso_margin, lambda_vol=aniso_vol_reg, n_classes=N_CLASSES)[0]
+    if kind == "bw":
+        return bures_wasserstein_loss(
+            mdl, X_in, y_in, PROTOS_BW, frame_2d=FRAME_2D, metric_mode="euclidean",
+            use_fd=use_fd_flag, h=FD_STEP, temperature=2.5, anchor_weight=0.15,
+        )[0]
+    if kind == "grass":
+        return grassmann_gauss_map_loss(
+            mdl, X_in, y_in, PROTOS_GRASS, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED,
+            use_fd=use_fd_flag, h=FD_STEP, temperature=grass_temp, anchor_weight=0.30,
+        )[0]
+    if kind == "plucker":
+        return plucker_bivector_loss(
+            mdl, X_in, y_in, PROTOS_PLUCKER, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED,
+            use_fd=use_fd_flag, h=FD_STEP, temperature=plucker_temp, anchor_weight=0.25,
+        )[0]
+    raise ValueError(kind)
+
+method_meta = [
+    ("ce", "1. Cross-Entropy Baseline", "argmax_c z_c(x)", "#1f77b4", CE_LAYER_DIMS),
+    ("vol", "2. Volume-Element (2D-Slice)", "log sqrt(det g_slice) bands", "#2ca02c", LAYER_DIMS),
+    ("aniso", "3. Metric Anisotropy (2D-Slice)", "log(g_11 / g_22) bands", "#ff7f0e", LAYER_DIMS),
+    ("bw", "4. Bures-Wasserstein SPD", "argmin_c d_BW^2(g, G*_c)", "#9467bd", LAYER_DIMS),
+    ("grass", "5. Grassmannian Gauss Map", "argmin_c d_chord^2(U, U*_c)", "#d62728", LAYER_DIMS),
+    ("plucker", "6. Plucker Bivector", "argmax_c cos Theta_or(F, F*_c)", "#17becf", LAYER_DIMS),
+]
+
+trained_models = {}
+histories = {}
+train_times_ms = {}
+test_accs = {}
+
+eval_epochs = sorted(set(list(range(0, n_epochs, 10)) + [n_epochs - 1]))
+
+for key, label, crit_str, col, ldims in method_meta:
+    mdl = MoonsMLP(layer_dims=ldims, activation=HIDDEN_ACTIVATION, output_activation=OUTPUT_ACTIVATION, seed=7)
+    opt = torch.optim.Adam(mdl.parameters(), lr=0.02)
+    loss_hist, acc_hist, ep_hist = [], [], []
+    t0 = time.perf_counter()
+    for ep in range(n_epochs):
+        opt.zero_grad()
+        loss = compute_training_loss(key, mdl, X_train, y_train, use_fd_flag=USE_FD)
+        loss.backward()
+        opt.step()
+        loss_hist.append(loss.item())
+        if ep in eval_epochs:
+            preds_e = evaluate_model_preds(key, mdl, X_test, use_fd_flag=USE_FD)
+            acc_hist.append((preds_e == y_test).float().mean().item() * 100.0)
+            ep_hist.append(ep + 1)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    trained_models[key] = mdl
+    histories[key] = {"loss": loss_hist, "acc": acc_hist, "ep": ep_hist}
+    train_times_ms[key] = dt_ms
+    test_accs[key] = acc_hist[-1]
+
+ad_tag = "1st-Order (3N FD)" if USE_FD else "2nd-Order (2D jacfwd)"
+print(f"{'Training Objective':<34} | {'Decision Criterion':<30} | {'AD Mode':<21} | {'Time (ms)':>9} | {'Test Acc':>8}")
+print("-" * 114)
+for key, label, crit_str, _, _ in method_meta:
+    mode_lbl = "1st-Order (CE)" if key == "ce" else ad_tag
+    print(f"{label:<34} | {crit_str:<30} | {mode_lbl:<21} | {train_times_ms[key]:9.1f} | {test_accs[key]:7.2f}%")
+
+fig, axes = plt.subplots(1, 2, figsize=(14.5, 4.4))
+for key, label, _, col, _ in method_meta:
+    ls = "--" if key == "ce" else "-"
+    axes[0].plot(range(1, n_epochs + 1), histories[key]["loss"], color=col, ls=ls, lw=2.0, label=label)
+    axes[1].plot(histories[key]["ep"], histories[key]["acc"], marker="o", color=col, ls=ls, lw=2.0, ms=3.5, label=f"{label} ({test_accs[key]:.1f}%)")
+
+axes[0].set_yscale("log")
+axes[0].set_xlabel("Training Epoch")
+axes[0].set_ylabel("Training Loss (log scale)")
+axes[0].set_title(f"Training Loss Convergence (USE_FD={USE_FD})")
+axes[0].legend(fontsize=8.2)
+axes[0].grid(alpha=0.3, which="both")
+
+axes[1].set_xlabel("Training Epoch")
+axes[1].set_ylabel("Held-Out Test Accuracy (%)")
+axes[1].set_title("Purely Geometric vs. Coordinate Test Accuracy")
+axes[1].set_ylim(max(0.0, min(min(h["acc"]) for h in histories.values()) - 8.0), 103.0)
+axes[1].legend(fontsize=8.0, loc="lower right")
+axes[1].grid(alpha=0.3)
+
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Side-by-Side Comparison of Learned Geometric Decision Landscapes
+
+### What This Experiment Does
+Across the 2D input plane (or canonical 2D PCA slice if $d_0 > 2$), we render **all six trained models**:
+- **Top Row (`Predicted Class Regions`)**: Discrete class partition $\hat{y}(x) \in \{0, \dots, C-1\}$ overlaid with test samples.
+- **Bottom Row (`Native Continuous Geometric Margin / Scalar Field`)**:
+  - For **Volume-Element** and **Metric Anisotropy**: the continuous 1D scalar field ($\log\sqrt{\det g_{\text{slice}}}$, $\log(\tilde{g}_{11}/\tilde{g}_{22})$) overlaid with all $C - 1$ band decision walls $b_c$.
+  - For **Bures–Wasserstein**, **Grassmannian Gauss Map**, and **Plücker Bivector**: the continuous **top-2 geometric prototype margin** (gap between nearest and second-nearest class prototype in $d_{\mathrm{BW}}^2$, $d_{\mathrm{chord}}^2$, or $\cos\Theta_{\mathrm{or}}$), highlighting sharp, non-ordered Voronoi walls where the margin hits `0`.
+
+### How to Interpret the Landscapes
+When `N_CLASSES > 2`, compare Columns 2–3 (1D scalar bands) against Columns 4–6 (Bures–Wasserstein, Grassmannian, Plücker): the 1D band losses must squeeze intermediate bands between non-adjacent classes (Intermediate Value Theorem phantom strips), whereas the three multi-DOF geometric manifold losses carve clean, unconstrained Voronoi cells directly comparable to Cross-Entropy.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+def geom_band_thresholds(margin_val: float, n_cls: int) -> np.ndarray:
+    if n_cls <= 2:
+        return np.array([0.0])
+    idx = np.arange(n_cls - 1, dtype=np.float64)
+    return 2.0 * margin_val * (idx + 0.5 - 0.5 * (n_cls - 1))
+
+def compute_native_grid_field(kind: str, mdl: MoonsMLP, pts: torch.Tensor):
+    with torch.no_grad():
+        if kind == "ce":
+            logits = mdl(pts)
+            preds = logits.argmax(dim=-1).numpy().reshape(xx.shape)
+            if N_CLASSES == 2:
+                fld = (logits[:, 1] - logits[:, 0]).numpy().reshape(xx.shape)
+                return preds, fld, np.array([0.0]), "RdBu_r", "CE Logit Gap"
+            top2 = torch.topk(logits, k=2, dim=-1).values
+            fld = (top2[:, 0] - top2[:, 1]).numpy().reshape(xx.shape)
+            return preds, fld, np.array([]), "YlGnBu", "CE Top-2 Logit Margin"
+        if kind == "vol":
+            g = compute_2d_slice_metric(mdl, pts, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=USE_FD, h=FD_STEP)
+            lv = 0.5 * torch.log(torch.clamp(torch.linalg.det(g), min=1e-8))
+            preds = scalar_geometric_predict(lv, n_classes=N_CLASSES, margin=vol_margin).numpy().reshape(xx.shape)
+            return preds, lv.numpy().reshape(xx.shape), geom_band_thresholds(vol_margin, N_CLASSES), "RdBu_r", r"Log Volume $\log\sqrt{\det g}$"
+        if kind == "aniso":
+            g = compute_2d_slice_metric(mdl, pts, frame_2d=FRAME_2D, metric_mode="graph", use_fd=USE_FD, h=FD_STEP)
+            lr_ = torch.log(torch.clamp(g[:, 0, 0], min=1e-8) / torch.clamp(g[:, 1, 1], min=1e-8))
+            preds = scalar_geometric_predict(lr_, n_classes=N_CLASSES, margin=aniso_margin).numpy().reshape(xx.shape)
+            return preds, lr_.numpy().reshape(xx.shape), geom_band_thresholds(aniso_margin, N_CLASSES), "RdBu_r", r"Anisotropy $\log(g_{11}/g_{22})$"
+        if kind == "bw":
+            g = compute_2d_slice_metric(mdl, pts, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=USE_FD, h=FD_STEP)
+            d2 = compute_bures_wasserstein_dist_sq(g, PROTOS_BW)
+            preds = d2.argmin(dim=-1).numpy().reshape(xx.shape)
+            if N_CLASSES == 2:
+                fld = (d2[:, 0] - d2[:, 1]).numpy().reshape(xx.shape)
+                return preds, fld, np.array([0.0]), "RdBu_r", r"BW Gap $d^2_0 - d^2_1$"
+            s2 = torch.topk(d2, k=2, dim=-1, largest=False).values
+            fld = (s2[:, 1] - s2[:, 0]).numpy().reshape(xx.shape)
+            return preds, fld, np.array([]), "YlGnBu", r"BW Top-2 Geodesic Margin"
+        if kind == "grass":
+            U, _ = compute_gauss_map_frame(mdl, pts, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, proto_ambient_dim=PROTOS_GRASS.shape[1], use_fd=USE_FD, h=FD_STEP)
+            d2 = compute_grassmann_chordal_dist_sq(U, PROTOS_GRASS)
+            preds = d2.argmin(dim=-1).numpy().reshape(xx.shape)
+            if N_CLASSES == 2:
+                fld = (d2[:, 0] - d2[:, 1]).numpy().reshape(xx.shape)
+                return preds, fld, np.array([0.0]), "RdBu_r", r"Grassmann Gap $d^2_0 - d^2_1$"
+            s2 = torch.topk(d2, k=2, dim=-1, largest=False).values
+            fld = (s2[:, 1] - s2[:, 0]).numpy().reshape(xx.shape)
+            return preds, fld, np.array([]), "YlGnBu", r"Grassmann Top-2 Chordal Margin"
+        if kind == "plucker":
+            J_Q = compute_2d_slice_jacobian(mdl, pts, frame_2d=FRAME_2D, use_fd=USE_FD, h=FD_STEP)
+            F_mat = torch.cat([torch.eye(2, dtype=pts.dtype).unsqueeze(0).expand(pts.shape[0], 2, 2), J_Q], dim=1) if PROTOS_PLUCKER.shape[1] == J_Q.shape[1] + 2 else J_Q
+            cs = compute_plucker_bivector_cos(F_mat, PROTOS_PLUCKER)
+            preds = cs.argmax(dim=-1).numpy().reshape(xx.shape)
+            if N_CLASSES == 2:
+                fld = (cs[:, 1] - cs[:, 0]).numpy().reshape(xx.shape)
+                return preds, fld, np.array([0.0]), "RdBu_r", r"Plucker Gap $\cos_1 - \cos_0$"
+            top2 = torch.topk(cs, k=2, dim=-1).values
+            fld = (top2[:, 0] - top2[:, 1]).numpy().reshape(xx.shape)
+            return preds, fld, np.array([]), "YlGnBu", r"Plucker Top-2 Cosine Margin"
+        raise ValueError(kind)
+
+cls_cmap = ListedColormap([CLASS_COLORS[c % len(CLASS_COLORS)] for c in range(N_CLASSES)])
+cls_levels = np.arange(-0.5, N_CLASSES + 0.5, 1.0)
+short_titles = {
+    "ce": "Cross-Entropy",
+    "vol": "Volume-Element",
+    "aniso": "Metric Anisotropy",
+    "bw": "Bures-Wasserstein",
+    "grass": "Grassmannian",
+    "plucker": "Plucker Bivector",
+}
+
+fig, axes = plt.subplots(2, 6, figsize=(21.5, 7.2), sharex=True, sharey=True)
+for col_i, (key, _, _, _, _) in enumerate(method_meta):
+    preds_g, fld, thrs, cmap_name, fld_title = compute_native_grid_field(key, trained_models[key], grid_pts)
+
+    ax_top = axes[0, col_i]
+    ax_top.contourf(xx, yy, preds_g, levels=cls_levels, cmap=cls_cmap, alpha=0.38)
+    ax_top.contour(xx, yy, preds_g, levels=np.arange(0.5, N_CLASSES - 0.5, 1.0), colors="k", linewidths=1.1, alpha=0.7)
+    for c in range(N_CLASSES):
+        mc = (y_test == c).numpy()
+        ax_top.scatter(X_test_2d[mc, 0], X_test_2d[mc, 1], c=CLASS_COLORS[c % len(CLASS_COLORS)], edgecolors="k", lw=0.45, s=22, label=f"C{c}")
+    ax_top.set_title(f"{short_titles[key]}\nTest Acc: {test_accs[key]:.1f}%", fontsize=10, fontweight="bold")
+
+    ax_bot = axes[1, col_i]
+    if cmap_name == "RdBu_r":
+        vm = max(float(np.percentile(np.abs(fld), 96)), 0.25)
+        im = ax_bot.contourf(xx, yy, fld, levels=22, cmap=cmap_name, vmin=-vm, vmax=vm)
+    else:
+        im = ax_bot.contourf(xx, yy, fld, levels=22, cmap=cmap_name)
+    valid_t = sorted([float(t) for t in thrs if fld.min() < t < fld.max()])
+    if valid_t:
+        ax_bot.contour(xx, yy, fld, levels=valid_t, colors="k", linewidths=1.5)
+    for c in range(N_CLASSES):
+        mc = (y_test == c).numpy()
+        ax_bot.scatter(X_test_2d[mc, 0], X_test_2d[mc, 1], c=CLASS_COLORS[c % len(CLASS_COLORS)], edgecolors="w", lw=0.4, s=16)
+    ax_bot.set_title(fld_title, fontsize=9.2)
+    ax_bot.set_xlabel("$u^1$")
+    plt.colorbar(im, ax=ax_bot, fraction=0.046, pad=0.03)
+
+axes[0, 0].set_ylabel("Predicted Regions\n$u^2$")
+axes[0, 0].legend(fontsize=7.2, loc="best", ncol=2)
+axes[1, 0].set_ylabel("Native Margin / Field\n$u^2$")
+plt.suptitle(f"Decision Landscapes: Cross-Entropy vs. Five 2D-Slice Geometric Losses (USE_FD={USE_FD})", y=1.02, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Back-Reaction on the Parameter Manifold ($G^\Theta$ Spectrum) & Layerwise Metric Conditioning
+
+### What This Experiment Does
+Mirroring Sections 3–5 of Notebook 05, we analyze how each of the six training objectives shapes both:
+1. **The $P \times P$ Parameter Manifold Output Pullback Spectrum** $G^\Theta_{\mu\nu}(\theta) = \mathbb{E}_x[(J_\theta z)^T (J_\theta z)]$ (log–log eigenvalue decay).
+2. **Layerwise Riemannian Log-Volume Separation** $\Delta \log\sqrt{\det g^{(\ell)}_{\text{slice}}}$ between outer classes (`Class C-1` vs. `Class 0`) across depth $\ell \in \{1, \dots, L\}$.
+3. **Layerwise Metric Spectral Conditioning** $\mathbb{E}[\log_{10}(\lambda_1^{(\ell)}/\lambda_2^{(\ell)})]$ across depth $\ell \in \{1, \dots, L\}$, testing whether each loss preserves a non-degenerate, well-conditioned 2D immersion or suffers Cross-Entropy-style rank collapse at the output layer.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+def compute_param_pullback_spectrum(model: MoonsMLP, X_in: torch.Tensor) -> np.ndarray:
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    buffers = dict(model.named_buffers())
+    keys = list(params.keys())
+
+    def z_fn(p_dict, x_single):
+        return functional_call(model, (p_dict, buffers), (x_single.unsqueeze(0),)).squeeze(0)
+
+    J_dict = vmap(jacrev(z_fn, argnums=0), in_dims=(None, 0))(params, X_in)
+    N = X_in.shape[0]
+    J_flat = torch.cat([J_dict[k].reshape(-1, params[k].numel()) for k in keys], dim=-1)
+    G_theta = (J_flat.T @ J_flat) / float(N)
+    return torch.linalg.eigvalsh(G_theta).flip(0).clamp(min=1e-10).detach().numpy()
+
+layers_list = list(range(1, L + 1))
+P_geom = sum(p.numel() for p in trained_models["bw"].parameters())
+
+fig, axes = plt.subplots(1, 3, figsize=(17.5, 4.6))
+print(f"{'Method':<34} | {'Top G_theta':>11} | {'Eff Rank':>8} | {f'L{L} Vol Gap':>10} | {f'L{L} log10(l1/l2)':>15}")
+print("-" * 92)
+
+for key, label, _, col, _ in method_meta:
+    mdl = trained_models[key]
+    ls = "--" if key == "ce" else "-"
+
+    evals = compute_param_pullback_spectrum(mdl, X_train[:120])
+    p_norm = evals / evals.sum()
+    eff_rank = float(np.exp(-np.sum(p_norm * np.log(p_norm + 1e-15))))
+
+    vol_gaps, log_conds = [], []
+    for l_idx in layers_list:
+        g_l = compute_2d_slice_metric(mdl, X_test, frame_2d=FRAME_2D, layer_idx=l_idx, metric_mode="euclidean", eps=1e-7, use_fd=USE_FD, h=FD_STEP).detach()
+        lv_l = 0.5 * torch.log(torch.clamp(torch.linalg.det(g_l), min=1e-8))
+        vol_gaps.append((lv_l[y_test == (N_CLASSES - 1)].mean() - lv_l[y_test == 0].mean()).item())
+        _, _, cond = compute_metric_spectrum(g_l)
+        log_conds.append(torch.log10(torch.clamp(cond, min=1.0)).mean().item())
+
+    print(f"{label:<34} | {evals[0]:11.3f} | {eff_rank:8.2f} | {vol_gaps[-1]:+10.3f} | {log_conds[-1]:15.3f}")
+
+    axes[0].plot(range(1, len(evals) + 1), evals, color=col, ls=ls, lw=2.0, label=short_titles[key])
+    axes[1].plot(layers_list, vol_gaps, marker="o", color=col, ls=ls, lw=2.0, label=short_titles[key])
+    axes[2].plot(layers_list, log_conds, marker="s", color=col, ls=ls, lw=2.0, label=short_titles[key])
+
+axes[0].set_xscale("log")
+axes[0].set_yscale("log")
+axes[0].set_xlabel(f"Eigenvalue Index $k$ ($P_{{\\mathrm{{geom}}}} = {P_geom}$)")
+axes[0].set_ylabel(r"$\lambda_k(G^\Theta(\theta))$")
+axes[0].set_title(r"Induced Parameter Manifold Spectrum $G^\Theta$")
+axes[0].legend(fontsize=8.0)
+axes[0].grid(alpha=0.3, which="both")
+
+axes[1].axhline(0.0, color="k", lw=1.0, ls=":")
+axes[1].set_xticks(layers_list)
+axes[1].set_xticklabels([f"L{l} (d={LAYER_DIMS[l]})" for l in layers_list], fontsize=8.5)
+axes[1].set_ylabel(r"Signed Log-Volume Gap $\Delta \log\sqrt{\det g^{(\ell)}}$")
+axes[1].set_title(f"Layerwise Log-Volume Separation (y={N_CLASSES-1} vs y=0)")
+axes[1].legend(fontsize=8.0)
+axes[1].grid(alpha=0.3)
+
+axes[2].set_xticks(layers_list)
+axes[2].set_xticklabels([f"L{l} (d={LAYER_DIMS[l]})" for l in layers_list], fontsize=8.5)
+axes[2].set_ylabel(r"Mean $\log_{10}(\lambda_1^{(\ell)} / \lambda_2^{(\ell)})$")
+axes[2].set_title("Layerwise Spectral Condition Number Across Depth")
+axes[2].legend(fontsize=8.0)
+axes[2].grid(alpha=0.3)
+
+plt.suptitle("Parameter-Manifold Back-Reaction & Layerwise Metric Profiles Across All Six Objectives", y=1.03, fontsize=13)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 4. Compute, Memory & Autograd Graph Benchmark: `USE_FD=True` (1st-Order) vs. `USE_FD=False` (Exact 2nd-Order 2D-Slice AD)
+
+### What This Experiment Does
+Mirroring Section 6 of Notebook 05, we profile a single `forward + backward` training step using `torch.profiler` for **every one of the five geometric losses under both modes of the `use_fd` toggle** alongside `Cross-Entropy`:
+- **`use_fd = True` (1st-Order `3N` Finite Differences)**: Eliminates nested symbolic spatial autodiff completely.
+- **`use_fd = False` (Exact 2nd-Order 2D-Slice `jacfwd` AD)**: Differentiates symbolically along the 2D tangent slice ($O(1)$ in $d_0$) without finite-difference truncation error.
+
+### How to Interpret the Table & Three-Panel Cost Chart
+Look at the clean **speedup and memory reduction** from flipping `use_fd = False` $\to$ `True` across all five losses: `3N` FD slashes both latency and tensor allocation while keeping autograd node counts close to standard `Cross-Entropy`—and because all five losses are at most 2nd-order (never 3rd-order curvature), even exact 2D-slice AD stays in the lightweight `~3–6 MB/step` regime!
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+from torch.profiler import profile, ProfilerActivity
+
+def count_autograd_graph_nodes(grad_fn) -> int:
+    visited = set()
+    stack = [grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is None or node in visited:
+            continue
+        visited.add(node)
+        for next_node, _ in getattr(node, "next_functions", []):
+            stack.append(next_node)
+    return len(visited)
+
+def benchmark_step(loss_builder, net_ref, n_repeats: int = 12):
+    net_ref.zero_grad(set_to_none=True)
+    loss_val = loss_builder()
+    nodes = count_autograd_graph_nodes(loss_val.grad_fn)
+    loss_val.backward()
+
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+        net_ref.zero_grad(set_to_none=True)
+        l_p = loss_builder()
+        l_p.backward()
+    mem_mb = sum(e.cpu_memory_usage for e in prof.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+
+    t0 = time.perf_counter()
+    for _ in range(n_repeats):
+        net_ref.zero_grad(set_to_none=True)
+        l_t = loss_builder()
+        l_t.backward()
+    step_ms = (time.perf_counter() - t0) * 1000.0 / n_repeats
+    return step_ms, mem_mb, nodes
+
+p_ce = MoonsMLP(layer_dims=CE_LAYER_DIMS, activation=HIDDEN_ACTIVATION, output_activation=OUTPUT_ACTIVATION, seed=7)
+p_g = MoonsMLP(layer_dims=LAYER_DIMS, activation=HIDDEN_ACTIVATION, output_activation=OUTPUT_ACTIVATION, seed=7)
+
+bench_rows = []
+ms_ce, mb_ce, nd_ce = benchmark_step(lambda: compute_training_loss("ce", p_ce, X_train, y_train, True), p_ce)
+bench_rows.append({"key": "ce", "name": "Cross-Entropy", "mode": "1st (CE)", "use_fd": True, "ms": ms_ce, "mb": mb_ce, "nodes": nd_ce, "color": "#1f77b4", "acc": test_accs["ce"]})
+
+for key, _, _, col, _ in method_meta[1:]:
+    for fd_flag, m_lbl in [(True, "1st (3N FD)"), (False, "2nd (2D AD)")]:
+        ms, mb, nd = benchmark_step(lambda k=key, f=fd_flag: compute_training_loss(k, p_g, X_train, y_train, f), p_g)
+        bench_rows.append({"key": key, "name": short_titles[key], "mode": m_lbl, "use_fd": fd_flag, "ms": ms, "mb": mb, "nodes": nd, "color": col, "acc": test_accs[key]})
+
+print(f"{'Objective':<20} | {'Mode':<12} | {'Latency (ms)':>12} | {'Memory (MB)':>11} | {'Nodes':>6} | {'vs CE (ms)':>10}")
+print("-" * 85)
+for r in bench_rows:
+    print(f"{r['name']:<20} | {r['mode']:<12} | {r['ms']:12.2f} | {r['mb']:11.2f} | {r['nodes']:6d} | {r['ms']/ms_ce:9.2f}x")
+
+fig, axes = plt.subplots(1, 3, figsize=(17.5, 4.8))
+geom_keys = [m[0] for m in method_meta[1:]]
+geom_labels = [short_titles[k] for k in geom_keys]
+fd_ms = [next(r["ms"] for r in bench_rows if r["key"] == k and r["use_fd"]) for k in geom_keys]
+ad_ms = [next(r["ms"] for r in bench_rows if r["key"] == k and not r["use_fd"]) for k in geom_keys]
+fd_mb = [next(r["mb"] for r in bench_rows if r["key"] == k and r["use_fd"]) for k in geom_keys]
+ad_mb = [next(r["mb"] for r in bench_rows if r["key"] == k and not r["use_fd"]) for k in geom_keys]
+
+x_pos = np.arange(len(geom_keys))
+w = 0.36
+axes[0].bar(x_pos - w / 2, fd_ms, width=w, color="#2ca02c", edgecolor="k", alpha=0.88, label="USE_FD=True (1st-Order 3N FD)")
+axes[0].bar(x_pos + w / 2, ad_ms, width=w, color="#d62728", edgecolor="k", alpha=0.82, label="USE_FD=False (Exact 2nd-Order AD)")
+axes[0].axhline(ms_ce, color="#1f77b4", ls="--", lw=2.0, label=f"Cross-Entropy Baseline ({ms_ce:.2f} ms)")
+axes[0].set_xticks(x_pos)
+axes[0].set_xticklabels(geom_labels, rotation=18, ha="right", fontsize=8.5)
+axes[0].set_ylabel("Step Latency (ms / step)")
+axes[0].set_title("Compute Cost: 1st-Order FD vs. Exact 2D-Slice AD")
+axes[0].legend(fontsize=7.8)
+axes[0].grid(axis="y", alpha=0.3)
+
+axes[1].bar(x_pos - w / 2, fd_mb, width=w, color="#2ca02c", edgecolor="k", alpha=0.88, label="USE_FD=True (1st-Order 3N FD)")
+axes[1].bar(x_pos + w / 2, ad_mb, width=w, color="#d62728", edgecolor="k", alpha=0.82, label="USE_FD=False (Exact 2nd-Order AD)")
+axes[1].axhline(mb_ce, color="#1f77b4", ls="--", lw=2.0, label=f"Cross-Entropy Baseline ({mb_ce:.2f} MB)")
+axes[1].set_xticks(x_pos)
+axes[1].set_xticklabels(geom_labels, rotation=18, ha="right", fontsize=8.5)
+axes[1].set_ylabel("Tensor Allocation (MB / step)")
+axes[1].set_title("Memory Cost: 1st-Order FD vs. Exact 2D-Slice AD")
+axes[1].legend(fontsize=7.8)
+axes[1].grid(axis="y", alpha=0.3)
+
+for r in bench_rows:
+    mk = "s" if r["key"] == "ce" else ("o" if r["use_fd"] else "^")
+    sz = max(np.sqrt(r["mb"]) * 55.0, 85.0)
+    lbl = f"{r['name']} ({'FD' if r['use_fd'] else 'AD'})" if r["key"] != "ce" else "Cross-Entropy"
+    axes[2].scatter(r["ms"], r["mb"], s=sz, color=r["color"], marker=mk, edgecolors="k", lw=1.2, alpha=0.88, label=lbl)
+axes[2].set_xscale("log")
+axes[2].set_yscale("log")
+axes[2].set_xlabel("Latency (ms / step, log scale)")
+axes[2].set_ylabel("Memory (MB / step, log scale)")
+axes[2].set_title("Compute vs. Memory Frontier (o = FD, ^ = Exact AD)")
+axes[2].legend(fontsize=7.0, ncol=2, loc="lower right")
+axes[2].grid(alpha=0.3, which="both")
+
+plt.suptitle("Compute & Memory Benchmark: 1st-Order 2D-Slice FD Toggle vs. Exact 2nd-Order 2D-Slice AD", y=1.03, fontsize=13)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 5. $5 \times 6$ Cross-Evaluation Matrix of Final-Layer Geometric Readouts
+
+### What This Experiment Does
+Mirroring Section 7 of Notebook 05, we evaluate **all five geometric readouts (rows)**—**Volume-Element**, **Metric Anisotropy**, **Bures–Wasserstein**, **Grassmannian Gauss Map**, and **Plücker Bivector**—across **all six trained networks (columns)** (`Cross-Entropy` + the five geometric models).
+
+To test geometric selectivity fairly across all models (even when `m_ce` has output width `max(d_L, C)`):
+- For the two fixed-formula scalar readouts (`Volume-Element` and `Metric Anisotropy`), we apply their exact band predictor (`scalar_geometric_predict`) to every model.
+- For the three prototype-based manifold readouts (`Bures–Wasserstein`, `Grassmannian`, `Plücker`), we evaluate the trained prototypes on their target model (and on all models sharing matching ambient dimension) **and also report nearest-class-centroid accuracy fitted on `X_train`**, measuring whether a model's learned representations naturally separate classes in each geometric space.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+row_keys = ["vol", "aniso", "bw", "grass", "plucker"]
+row_names = [short_titles[k] for k in row_keys]
+col_keys = [m[0] for m in method_meta]
+col_names = [short_titles[k] for k in col_keys]
+
+def centroid_manifold_acc(readout: str, mdl: MoonsMLP) -> tuple[float, np.ndarray]:
+    with torch.no_grad():
+        if readout == "bw":
+            g_tr = compute_2d_slice_metric(mdl, X_train, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=USE_FD, h=FD_STEP)
+            g_te = compute_2d_slice_metric(mdl, X_test, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=USE_FD, h=FD_STEP)
+            g_gr = compute_2d_slice_metric(mdl, grid_pts, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=USE_FD, h=FD_STEP)
+            cents = torch.stack([g_tr[y_train == c].mean(dim=0) for c in range(N_CLASSES)], dim=0)
+            preds_te = compute_bures_wasserstein_dist_sq(g_te, cents).argmin(dim=-1)
+            preds_gr = compute_bures_wasserstein_dist_sq(g_gr, cents).argmin(dim=-1).numpy().reshape(xx.shape)
+            return (preds_te == y_test).float().mean().item() * 100.0, preds_gr
+        if readout == "grass":
+            U_tr, _ = compute_gauss_map_frame(mdl, X_train, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=USE_FD, h=FD_STEP)
+            U_te, _ = compute_gauss_map_frame(mdl, X_test, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=USE_FD, h=FD_STEP)
+            U_gr, _ = compute_gauss_map_frame(mdl, grid_pts, frame_2d=FRAME_2D, graph_embed=GRAPH_EMBED, use_fd=USE_FD, h=FD_STEP)
+            cents = []
+            for c in range(N_CLASSES):
+                Uc = U_tr[y_train == c]
+                # Mean projector P_c = E[U U^T], top-2 eigenvectors give Fréchet mean on Gr(2, m)
+                P_c = torch.einsum("nmi,nki->mk", Uc, Uc) / max(Uc.shape[0], 1)
+                _, ev = torch.linalg.eigh(P_c)
+                cents.append(ev[:, -2:])
+            cents_t = torch.stack(cents, dim=0)
+            preds_te = compute_grassmann_chordal_dist_sq(U_te, cents_t).argmin(dim=-1)
+            preds_gr = compute_grassmann_chordal_dist_sq(U_gr, cents_t).argmin(dim=-1).numpy().reshape(xx.shape)
+            return (preds_te == y_test).float().mean().item() * 100.0, preds_gr
+        if readout == "plucker":
+            def get_F(X_in):
+                JQ = compute_2d_slice_jacobian(mdl, X_in, frame_2d=FRAME_2D, use_fd=USE_FD, h=FD_STEP)
+                if JQ.shape[1] <= 2:
+                    eye2 = torch.eye(2, dtype=X_in.dtype).unsqueeze(0).expand(X_in.shape[0], 2, 2)
+                    return torch.cat([eye2, JQ], dim=1)
+                return JQ
+            F_tr, F_te, F_gr = get_F(X_train), get_F(X_test), get_F(grid_pts)
+            cos_te = compute_plucker_bivector_cos(F_te, F_tr)
+            cos_gr = compute_plucker_bivector_cos(F_gr, F_tr)
+            scores_te = torch.stack([cos_te[:, y_train == c].mean(dim=-1) for c in range(N_CLASSES)], dim=-1)
+            scores_gr = torch.stack([cos_gr[:, y_train == c].mean(dim=-1) for c in range(N_CLASSES)], dim=-1)
+            return (scores_te.argmax(dim=-1) == y_test).float().mean().item() * 100.0, scores_gr.argmax(dim=-1).numpy().reshape(xx.shape)
+        raise ValueError(readout)
+
+acc_mat = np.zeros((5, 6), dtype=np.float64)
+grid_preds_mat = [[None for _ in range(6)] for _ in range(5)]
+
+for r_i, r_key in enumerate(row_keys):
+    for c_i, c_key in enumerate(col_keys):
+        mdl = trained_models[c_key]
+        if r_key == c_key or r_key in ("vol", "aniso"):
+            p_te = evaluate_model_preds(r_key, mdl, X_test, use_fd_flag=USE_FD)
+            acc_mat[r_i, c_i] = (p_te == y_test).float().mean().item() * 100.0
+            grid_preds_mat[r_i][c_i] = evaluate_model_preds(r_key, mdl, grid_pts, use_fd_flag=USE_FD).numpy().reshape(xx.shape)
+        else:
+            acc_c, p_gr = centroid_manifold_acc(r_key, mdl)
+            acc_mat[r_i, c_i] = acc_c
+            grid_preds_mat[r_i][c_i] = p_gr
+
+hdr = " | ".join(f"{cn[:10]:>10}" for cn in col_names)
+print(f"{'Readout \\ Trained Model':<22} | {hdr}")
+print("-" * 100)
+for r_i, rn in enumerate(row_names):
+    vals = " | ".join(f"{acc_mat[r_i, c_i]:9.1f}%" for c_i in range(6))
+    print(f"{rn:<22} | {vals}")
+
+fig, axes = plt.subplots(5, 6, figsize=(20.5, 15.5), sharex=True, sharey=True)
+for r_i, r_key in enumerate(row_keys):
+    for c_i, c_key in enumerate(col_keys):
+        ax = axes[r_i, c_i]
+        p_grid = grid_preds_mat[r_i][c_i]
+        ax.contourf(xx, yy, p_grid, levels=cls_levels, cmap=cls_cmap, alpha=0.38)
+        ax.contour(xx, yy, p_grid, levels=np.arange(0.5, N_CLASSES - 0.5, 1.0), colors="k", linewidths=0.9, alpha=0.6)
+        for c in range(N_CLASSES):
+            mc = (y_test == c).numpy()
+            ax.scatter(X_test_2d[mc, 0], X_test_2d[mc, 1], c=CLASS_COLORS[c % len(CLASS_COLORS)], edgecolors="w", lw=0.35, s=14, alpha=0.9)
+
+        is_target = (r_key == c_key)
+        acc_v = acc_mat[r_i, c_i]
+        tag = f"★ Target ({acc_v:.1f}%)" if is_target else f"Acc: {acc_v:.1f}%"
+        if r_i == 0:
+            ax.set_title(f"{col_names[c_i]}\n({tag})", fontsize=9.2, fontweight="bold" if is_target else "normal")
+        else:
+            ax.set_title(f"({tag})", fontsize=8.8, fontweight="bold" if is_target else "normal")
+        if is_target:
+            for sp in ax.spines.values():
+                sp.set_edgecolor("#111111")
+                sp.set_linewidth(2.4)
+        if c_i == 0:
+            ax.set_ylabel(f"{row_names[r_i]}\n$u^2$", fontsize=9.5)
+        if r_i == 4:
+            ax.set_xlabel("$u^1$", fontsize=9.0)
+
+plt.suptitle(f"5x6 Cross-Evaluation Matrix of Final-Layer Geometric Readouts Across Trained Models (USE_FD={USE_FD})", y=1.01, fontsize=14)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 6. High-Dimensional 2D-Slice Scaling ($d_0 = 2 \to 64$) & Direct Ambient Orthogonal Regime ($d_L = 2C$)
+
+### What This Experiment Does
+To verify that canonical 2D slicing truly eliminates $d_0$-dimensional scaling bottlenecks—and to showcase **direct ambient mutual orthogonality** in $\mathrm{Gr}(2, 2C)$ and $\Lambda^2 \mathbb{R}^{2C}$ (`graph_embed=False`)—we run two stress tests:
+1. **Input-Dimension Scaling Sweep ($d_0 \in \{2, 8, 16, 32, 64\}$, $C = 5$, $d_L = 2C = 10$)**: Profiles step latency and memory for all five 2D-slice geometric losses under both `use_fd=True` and `use_fd=False` against `Cross-Entropy`, confirming near-flat $O(1)$ scaling in $d_0$.
+2. **End-to-End High-Dimensional Classification ($d_0 = 32, C = 5, d_L = 10$)**: Trains all six models under **both `USE_FD=True` and `USE_FD=False`** and compares accuracy and training speed—confirming that 1st-order `3N` FD reproduces exact 2nd-order 2D-slice AD accuracy at a fraction of the compute cost.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+d0_grid = [2, 8, 16, 32, 64]
+C_hd = 5
+dL_hd = 2 * C_hd  # 10 -> strictly mutually orthogonal 2-planes in Gr(2, 10) and Lambda^2 R^10!
+p_bw_hd = build_bures_wasserstein_prototypes(C_hd, metric_mode="euclidean")
+p_gr_hd = build_grassmann_prototypes(C_hd, output_dim=dL_hd, graph_embed=False, seed=0)
+p_pl_hd = build_plucker_prototypes(C_hd, output_dim=dL_hd, graph_embed=False, seed=0)
+
+scale_keys = [
+    ("CE (1st)", "#1f77b4", "--", "s"),
+    ("Vol (FD)", "#2ca02c", "-", "o"),
+    ("Aniso (FD)", "#ff7f0e", "-", "o"),
+    ("BW (FD)", "#9467bd", "-", "o"),
+    ("Grass (FD)", "#d62728", "-", "o"),
+    ("Plucker (FD)", "#17becf", "-", "o"),
+    ("BW (Exact AD)", "#9467bd", ":", "^"),
+    ("Grass (Exact AD)", "#d62728", ":", "^"),
+    ("Plucker (Exact AD)", "#17becf", ":", "^"),
+]
+scale_ms = {k[0]: [] for k in scale_keys}
+scale_mb = {k[0]: [] for k in scale_keys}
+
+for d0_val in d0_grid:
+    Xd, yd, _, _ = get_synthetic_dataset("blobs", n_train=160, n_test=40, n_classes=C_hd, input_dim=d0_val, cluster_std=1.2, seed=42)
+    Qd = compute_canonical_2frame(Xd)
+    net_d = MoonsMLP(layer_dims=[d0_val, 32, 32, dL_hd], activation=HIDDEN_ACTIVATION, output_activation="identity", seed=7)
+
+    builders = {
+        "CE (1st)": lambda: nn.CrossEntropyLoss()(net_d(Xd)[:, :C_hd], yd),
+        "Vol (FD)": lambda: volume_contrastive_loss(compute_2d_slice_metric(net_d, Xd, frame_2d=Qd, metric_mode="euclidean", use_fd=True), yd, margin=0.30, n_classes=C_hd)[0],
+        "Aniso (FD)": lambda: anisotropy_margin_loss(compute_2d_slice_metric(net_d, Xd, frame_2d=Qd, metric_mode="graph", use_fd=True), yd, margin=0.30, n_classes=C_hd)[0],
+        "BW (FD)": lambda: bures_wasserstein_loss(net_d, Xd, yd, p_bw_hd, frame_2d=Qd, use_fd=True)[0],
+        "Grass (FD)": lambda: grassmann_gauss_map_loss(net_d, Xd, yd, p_gr_hd, frame_2d=Qd, graph_embed=False, use_fd=True)[0],
+        "Plucker (FD)": lambda: plucker_bivector_loss(net_d, Xd, yd, p_pl_hd, frame_2d=Qd, graph_embed=False, use_fd=True)[0],
+        "BW (Exact AD)": lambda: bures_wasserstein_loss(net_d, Xd, yd, p_bw_hd, frame_2d=Qd, use_fd=False)[0],
+        "Grass (Exact AD)": lambda: grassmann_gauss_map_loss(net_d, Xd, yd, p_gr_hd, frame_2d=Qd, graph_embed=False, use_fd=False)[0],
+        "Plucker (Exact AD)": lambda: plucker_bivector_loss(net_d, Xd, yd, p_pl_hd, frame_2d=Qd, graph_embed=False, use_fd=False)[0],
+    }
+    for s_name, _, _, _ in scale_keys:
+        ms_v, mb_v, _ = benchmark_step(builders[s_name], net_d, n_repeats=8)
+        scale_ms[s_name].append(ms_v)
+        scale_mb[s_name].append(mb_v)
+
+print("=== Input-Dimension Scaling (d_0 = 2 -> 64, C = 5, d_L = 10, N = 160) — Latency (ms) / Memory (MB) ===")
+print(f"{'d_0':>4} | {'CE':>13} | {'BW(FD)':>13} | {'Grass(FD)':>13} | {'Pluck(FD)':>13} | {'Grass(AD)':>13} | {'Pluck(AD)':>13}")
+print("-" * 97)
+for idx_d, d0_val in enumerate(d0_grid):
+    fmt = lambda k: f"{scale_ms[k][idx_d]:5.2f}/{scale_mb[k][idx_d]:5.2f}"
+    print(f"{d0_val:4d} | {fmt('CE (1st)'):>13} | {fmt('BW (FD)'):>13} | {fmt('Grass (FD)'):>13} | {fmt('Plucker (FD)'):>13} | {fmt('Grass (Exact AD)'):>13} | {fmt('Plucker (Exact AD)'):>13}")
+
+# End-to-end d_0 = 32, C = 5, d_L = 10 training comparison: USE_FD=True vs USE_FD=False
+X32_tr, y32_tr, X32_te, y32_te = get_synthetic_dataset("blobs", n_train=200, n_test=100, n_classes=C_hd, input_dim=32, cluster_std=2.5, seed=42)
+Q32 = compute_canonical_2frame(X32_tr)
+
+print("\n=== High-Dimensional Classification Check (d_0 = 32, C = 5, d_L = 10, 90 Adam epochs) ===")
+print(f"{'Method':<22} | {'FD Acc':>8} | {'FD Time':>9} | {'Exact AD Acc':>12} | {'Exact AD Time':>13} | {'FD Speedup':>10}")
+print("-" * 88)
+for name_hd in ["Cross-Entropy", "Volume-Element", "Metric Anisotropy", "Bures-Wasserstein", "Grassmannian", "Plucker Bivector"]:
+    row_res = {}
+    for fd_flag in ([True] if name_hd == "Cross-Entropy" else [True, False]):
+        net32 = MoonsMLP(layer_dims=[32, 24, 24, dL_hd], activation=HIDDEN_ACTIVATION, output_activation="identity", seed=7)
+        opt32 = torch.optim.Adam(net32.parameters(), lr=0.015)
+        t0 = time.perf_counter()
+        for _ in range(90):
+            opt32.zero_grad()
+            if name_hd == "Cross-Entropy":
+                l32 = nn.CrossEntropyLoss()(net32(X32_tr)[:, :C_hd], y32_tr)
+            elif name_hd == "Volume-Element":
+                g32 = compute_2d_slice_metric(net32, X32_tr, frame_2d=Q32, metric_mode="euclidean", use_fd=fd_flag)
+                l32 = volume_contrastive_loss(g32, y32_tr, margin=0.30, lambda_iso=0.005, n_classes=C_hd)[0]
+            elif name_hd == "Metric Anisotropy":
+                g32 = compute_2d_slice_metric(net32, X32_tr, frame_2d=Q32, metric_mode="graph", use_fd=fd_flag)
+                l32 = anisotropy_margin_loss(g32, y32_tr, margin=0.30, lambda_vol=0.01, n_classes=C_hd)[0]
+            elif name_hd == "Bures-Wasserstein":
+                l32 = bures_wasserstein_loss(net32, X32_tr, y32_tr, p_bw_hd, frame_2d=Q32, use_fd=fd_flag)[0]
+            elif name_hd == "Grassmannian":
+                l32 = grassmann_gauss_map_loss(net32, X32_tr, y32_tr, p_gr_hd, frame_2d=Q32, graph_embed=False, use_fd=fd_flag)[0]
+            else:
+                l32 = plucker_bivector_loss(net32, X32_tr, y32_tr, p_pl_hd, frame_2d=Q32, graph_embed=False, use_fd=fd_flag)[0]
+            l32.backward()
+            opt32.step()
+        dt32 = (time.perf_counter() - t0) * 1000.0
+        with torch.no_grad():
+            if name_hd == "Cross-Entropy":
+                p32 = net32(X32_te)[:, :C_hd].argmax(dim=-1)
+            elif name_hd == "Volume-Element":
+                g32 = compute_2d_slice_metric(net32, X32_te, frame_2d=Q32, metric_mode="euclidean", use_fd=fd_flag)
+                p32 = scalar_geometric_predict(0.5 * torch.log(torch.clamp(torch.linalg.det(g32), min=1e-8)), n_classes=C_hd, margin=0.30)
+            elif name_hd == "Metric Anisotropy":
+                g32 = compute_2d_slice_metric(net32, X32_te, frame_2d=Q32, metric_mode="graph", use_fd=fd_flag)
+                p32 = scalar_geometric_predict(torch.log(torch.clamp(g32[:, 0, 0], min=1e-8) / torch.clamp(g32[:, 1, 1], min=1e-8)), n_classes=C_hd, margin=0.30)
+            elif name_hd == "Bures-Wasserstein":
+                p32 = bures_wasserstein_predict(net32, X32_te, p_bw_hd, frame_2d=Q32, use_fd=fd_flag)
+            elif name_hd == "Grassmannian":
+                p32 = grassmann_gauss_map_predict(net32, X32_te, p_gr_hd, frame_2d=Q32, graph_embed=False, use_fd=fd_flag)
+            else:
+                p32 = plucker_bivector_predict(net32, X32_te, p_pl_hd, frame_2d=Q32, graph_embed=False, use_fd=fd_flag)
+            acc32 = (p32 == y32_te).float().mean().item() * 100.0
+        row_res[fd_flag] = (acc32, dt32)
+    if name_hd == "Cross-Entropy":
+        print(f"{name_hd:<22} | {row_res[True][0]:7.2f}% | {row_res[True][1]:6.1f} ms | {'--':>12} | {'--':>13} | {'--':>10}")
+    else:
+        spd = row_res[False][1] / max(row_res[True][1], 1e-6)
+        print(f"{name_hd:<22} | {row_res[True][0]:7.2f}% | {row_res[True][1]:6.1f} ms | {row_res[False][0]:11.2f}% | {row_res[False][1]:10.1f} ms | {spd:9.2f}x")
+
+fig, axes = plt.subplots(1, 2, figsize=(14.8, 4.6))
+for s_name, col, ls, mk in scale_keys:
+    axes[0].plot(d0_grid, scale_ms[s_name], color=col, ls=ls, marker=mk, lw=2.0, label=s_name)
+    axes[1].plot(d0_grid, scale_mb[s_name], color=col, ls=ls, marker=mk, lw=2.0, label=s_name)
+
+for ax, ylbl, ttl in [
+    (axes[0], "Step Latency (ms / step)", r"O(1) Input-Dimension Latency Scaling ($d_0 = 2 \to 64$)"),
+    (axes[1], "Step Memory (MB / step)", r"O(1) Input-Dimension Memory Scaling ($d_0 = 2 \to 64$)"),
+]:
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(d0_grid)
+    ax.set_xticklabels([str(v) for v in d0_grid])
+    ax.set_xlabel("Ambient Input Dimension $d_0$")
+    ax.set_ylabel(ylbl)
+    ax.set_title(ttl)
+    ax.grid(alpha=0.3, which="both")
+axes[0].legend(fontsize=7.6, ncol=2, loc="upper left")
+plt.suptitle("Canonical 2D-Slice Scaling Across Input Dimension (Direct Ambient d_L = 2C = 10)", y=1.03, fontsize=13)
+plt.tight_layout()
+plt.show()
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "10 - extended geometric losses.ipynb", cells)
+
+
+def build_notebook_11() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 11: Full Geometric Loss Comparison on CIFAR-100 with a Simple CNN
+
+## Research Objective
+In Notebook 10, we introduced efficient **canonical 2D-slice** geometric losses with a 1st-order finite-difference (`USE_FD=True`) vs. exact symbolic autodiff (`USE_FD=False`) toggle. Here we scale the **complete suite of all 10 differential-geometric losses**—alongside a standard **Cross-Entropy** baseline (**11 methods total**)—to a real, high-dimensional, 100-class computer vision benchmark: **CIFAR-100** ($3 \times 32 \times 32$ RGB images, $d_0 = 3{,}072$, $C = 100$ fine classes grouped into $20$ semantic superclasses), using an identical smooth convolutional architecture (`SimpleCifarCNN`: 5 convolutions with `GroupNorm` + `GELU` + `AdaptiveAvgPool2d`, $\sim 80\text{K–}99\text{K}$ parameters):
+
+### Baseline (1)
+1. **Cross-Entropy (`CE`)**: Standard coordinate-logit supervision (`d_L = 100`, `1N` forward pass).
+
+### Group A — 1D Scalar-Invariant Band Losses (4)
+2. **Gaussian Curvature (`Curv`, 2nd-order intrinsic $K$)**: 1D ordered bands on bounded 2D-slice Gaussian curvature $K(x)$ via Gauss's equation (`d_L = 16`, `7N` central FD stencil vs. exact 3rd-order `vmap(jacfwd(jacfwd))`).
+3. **Volume-Element (`Vol`)**: 1D ordered bands on $\log\sqrt{\det g_{\text{slice}}(x)}$ (`d_L = 16`, `3N` FD).
+4. **Metric Anisotropy (`Aniso`)**: 1D ordered bands on $\log(\tilde{g}_{11}(x)/\tilde{g}_{22}(x))$ (`d_L = 16`, `3N` FD).
+5. **Spectral Eccentricity (`Ecc`)**: 1D ordered bands on frame-rotation-invariant $\log(\lambda_1(x)/\lambda_2(x)) \ge 0$ (`d_L = 16`, `3N` FD).
+
+### Group B — High-DOF Riemannian & Product-Manifold Losses (6)
+6. **Bures–Wasserstein SPD (`BW`, 16-fiber)**: Optimal-transport geodesic Voronoi classification on $(\mathrm{Sym}^+_2)^{16}$ (`d_L = 32`, `3N` FD—**3× narrower** than Cross-Entropy!).
+7. **Hyperboloid DeWitt SPD (`DeWitt`, 16-fiber)**: Affine-invariant Riemannian geodesic Voronoi classification on the exact same 48-dim $(\mathrm{Sym}^+_2)^{16}$ product manifold (`d_L = 32`, `3N` FD), enabling a direct head-to-head comparison of **Bures–Wasserstein vs. DeWitt** geometry.
+8. **Conformal / Beltrami Shear (`Beltrami`, 16-fiber)**: Strictly scale- and $E(d_L)$-invariant hyperbolic Poincaré-disk Voronoi classification on $\mathbb{D}^{16}$ (`d_L = 64`, 4 output channels per $2\times 2$ fiber for well-conditioned Wishart initial shear, `3N` FD).
+9. **Grassmannian Gauss Map (`Grassmann`)**: Unoriented 2-plane chordal Voronoi classification over 100 strictly mutually orthogonal 2-planes in $\mathrm{Gr}(2, 200)$ (`d_L = 200`, `3N` FD).
+10. **Plücker Bivector (`Plücker`)**: Oriented 2-bivector Cauchy–Binet cosine classification over 100 mutually orthogonal oriented 2-frames in $\Lambda^2 \mathbb{R}^{200}$ (`d_L = 200`, `3N` FD).
+11. **Discrete Gauss-Map Turning (`Turning`)**: **Prototype-free**, $S_{100}$-symmetric extrinsic-curvature proxy minimizing intra-class Grassmannian turning $T_{ij} = 2 - \|U(x_i)^T U(x_j)\|_F^2$ while creasing cross-class boundaries (`d_L = 200`, `3N` FD), evaluated via post-hoc chordal Fréchet-mean class centroids.
+
+### Why Pixel-RMS Normalization Matters for $d_0 = 3{,}072$ Images
+A unit vector $q \in \mathbb{R}^{3072}$ has per-pixel RMS $1/\sqrt{3072} \approx 0.018$. Scaling the canonical 2D PCA slice to **unit per-pixel RMS**, $Q_{\text{rms}} = \sqrt{d_0}\, Q_0$, corresponds to pulling back the natural mean-squared pixel metric $\frac{1}{d_0}\|\mathrm{d}x\|_2^2$:
+- Places both 1st-order `3N` FD ($h = 10^{-3}$) and 2nd-order `7N` curvature FD ($h_K = 2\times 10^{-2}$) inside the `float32` sweet spot (`~0.2%` relative error against exact symbolic AD).
+- Leaves scale-invariant losses (**Grassmannian**, **Plücker**, **Beltrami**, **Eccentricity**, **Turning**) unchanged while lifting scale-sensitive losses (**Bures–Wasserstein**, **DeWitt**, **Volume**, **Anisotropy**, **Curvature**) out of the $10^{-6}$ numerical floor.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import math
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+
+from diffgeom.geometry import (
+    SimpleCifarCNN,
+    get_cifar100_dataset,
+    compute_canonical_2frame,
+    compute_2d_slice_jacobian,
+    compute_2d_slice_metric,
+    compute_2d_slice_curvature,
+    curvature_margin_loss,
+    volume_contrastive_loss,
+    anisotropy_margin_loss,
+    compute_spectral_eccentricity,
+    spectral_eccentricity_loss,
+    build_bures_wasserstein_prototypes,
+    compute_bures_wasserstein_dist_sq,
+    bures_wasserstein_loss,
+    build_log_fiber_prototypes,
+    fiber_hyperboloid_coords,
+    hyperboloid_dewitt_dist_sq,
+    log_fiber_dewitt_loss,
+    build_beltrami_prototypes,
+    _compute_beltrami_for_prototypes,
+    compute_poincare_dist_sq,
+    beltrami_shear_loss,
+    build_grassmann_prototypes,
+    compute_gauss_map_frame,
+    compute_grassmann_chordal_dist_sq,
+    grassmann_gauss_map_loss,
+    build_plucker_prototypes,
+    compute_plucker_bivector_cos,
+    plucker_bivector_loss,
+    discrete_gauss_turning_loss,
+    fit_grassmann_class_centroids,
+)
+
+# Experiment configuration (set N_TRAIN=None, N_TEST=None for full 50k/10k CIFAR-100)
+N_TRAIN = 10000
+N_TEST = 5000
+C_CLASSES = 100
+CNN_CHANNELS = (24, 48, 96)
+BATCH_SIZE = 256
+EPOCHS = 30
+USE_FD = True
+FD_STEP = 1e-3       # Optimal float32 step for 1st-order 3N 2D-slice Jacobian on Q_rms
+FD_CURV_STEP = 2e-2  # Optimal float32 step for 2nd-order 7N Gaussian curvature on Q_rms
+SEED = 7
+
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+
+t0 = time.perf_counter()
+X_train, y_train, X_test, y_test, meta = get_cifar100_dataset(
+    n_train=N_TRAIN, n_test=N_TEST, seed=42, dtype=torch.float32, return_meta=True
+)
+FINE_NAMES = meta["fine_names"]
+COARSE_NAMES = meta["coarse_names"]
+FINE_TO_COARSE = meta["fine_to_coarse"]
+t_load = time.perf_counter() - t0
+
+# Pixel-RMS-normalized canonical 2D PCA tangent slice (||q_i||_2 = sqrt(d_0) => RMS 1 per pixel)
+D0_IMG = 3 * 32 * 32
+t_pca = time.perf_counter()
+Q0_UNIT = compute_canonical_2frame(X_train)
+FRAME_2D = Q0_UNIT * math.sqrt(D0_IMG)
+t_pca = time.perf_counter() - t_pca
+
+# Verify FD vs. Exact 2D-slice AD for BOTH 1st-order Jacobian (3N) and 2nd-order Curvature (7N)
+probe_cnn = SimpleCifarCNN(out_dim=32, channels=CNN_CHANNELS, seed=SEED)
+J_ad = compute_2d_slice_jacobian(probe_cnn, X_train[:16], frame_2d=FRAME_2D, use_fd=False)
+J_fd = compute_2d_slice_jacobian(probe_cnn, X_train[:16], frame_2d=FRAME_2D, use_fd=True, h=FD_STEP)
+rel_err_j = ((J_fd - J_ad).norm() / J_ad.norm()).item()
+
+probe_curv = SimpleCifarCNN(out_dim=16, channels=CNN_CHANNELS, seed=SEED)
+_, K_ad = compute_2d_slice_curvature(probe_curv, X_train[:8], frame_2d=FRAME_2D, use_fd=False)
+_, K_fd = compute_2d_slice_curvature(probe_curv, X_train[:8], frame_2d=FRAME_2D, use_fd=True, h=FD_CURV_STEP)
+rel_err_k = ((K_fd - K_ad).norm() / (K_ad.norm() + 1e-12)).item()
+
+# Precompute manifold prototypes for C = 100 classes
+BW_FIBERS = 16
+PROTOS_BW = build_bures_wasserstein_prototypes(
+    C_CLASSES, scale=0.40, n_fibers=BW_FIBERS, metric_mode="euclidean", seed=0, dtype=torch.float32
+)
+DW_FIBERS, PROTOS_DW_S, PROTOS_DW_U = build_log_fiber_prototypes(
+    C_CLASSES, tau=0.45, graph_margin=0.25, n_fibers=16, seed=0, dtype=torch.float32
+)
+BELT_FIBERS = 16
+PROTOS_BELT = build_beltrami_prototypes(
+    C_CLASSES, radius=0.55, n_fibers=BELT_FIBERS, seed=0, dtype=torch.float32
+)
+PROTOS_GRASS = build_grassmann_prototypes(
+    C_CLASSES, output_dim=2 * C_CLASSES, graph_embed=False, seed=0, dtype=torch.float32
+)
+PROTOS_PLUCKER = build_plucker_prototypes(
+    C_CLASSES, output_dim=2 * C_CLASSES, graph_embed=False, seed=0, dtype=torch.float32
+)
+
+print(
+    f"CIFAR-100 loaded in {t_load:.2f}s | Train: {tuple(X_train.shape)}, Test: {tuple(X_test.shape)}, "
+    f"Fine={C_CLASSES}, Superclasses={len(COARSE_NAMES)}\n"
+    f"Canonical 2D PCA slice computed in {t_pca:.2f}s | Q_rms shape={tuple(FRAME_2D.shape)}\n"
+    f"1st-Order 3N FD (h={FD_STEP}) vs. Exact jacfwd rel error       : {rel_err_j:.4e} (Init J_Q RMS={J_fd.pow(2).mean().sqrt().item():.4f})\n"
+    f"2nd-Order 7N FD (h_K={FD_CURV_STEP}) vs. Exact jacfwd^2 rel error : {rel_err_k:.4e} (Init K RMS={K_fd.pow(2).mean().sqrt().item():.4f})\n"
+    f"Prototypes -> BW: {tuple(PROTOS_BW.shape)}, DeWitt: {tuple(PROTOS_DW_U.shape)}, "
+    f"Beltrami: {tuple(PROTOS_BELT.shape)}, Grassmann: {tuple(PROTOS_GRASS.shape)}, Plucker: {tuple(PROTOS_PLUCKER.shape)}"
+)
+
+# Visualize 6 sample CIFAR-100 images + the 2 canonical eigenimages (q_1, q_2)
+mean_rgb = np.array([0.5071, 0.4867, 0.4408], dtype=np.float32)[:, None, None]
+std_rgb = np.array([0.2675, 0.2565, 0.2761], dtype=np.float32)[:, None, None]
+
+fig, axes = plt.subplots(1, 8, figsize=(16.5, 2.35))
+for i in range(6):
+    img = np.clip(X_train[i].numpy() * std_rgb + mean_rgb, 0.0, 1.0).transpose(1, 2, 0)
+    axes[i].imshow(img)
+    axes[i].set_title(FINE_NAMES[int(y_train[i].item())], fontsize=8.5)
+    axes[i].axis("off")
+
+for j in range(2):
+    eig_img = Q0_UNIT[:, j].numpy().reshape(3, 32, 32).transpose(1, 2, 0)
+    eig_vis = (eig_img - eig_img.min()) / (eig_img.max() - eig_img.min() + 1e-8)
+    axes[6 + j].imshow(eig_vis)
+    axes[6 + j].set_title(f"Canonical PC{j + 1}\n($q_{j + 1}$ slice dir)", fontsize=8.5, fontweight="bold")
+    axes[6 + j].axis("off")
+
+plt.suptitle("CIFAR-100 Training Samples & Canonical 2D PCA Tangent Slice Directions $(q_1, q_2)$", y=1.04, fontsize=11.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Training & Classification Performance Across All 11 Objectives on CIFAR-100
+
+### What This Experiment Does
+We train **11** `SimpleCifarCNN(channels=(24, 48, 96))` models from identical initialization (`seed = 7`) for `30` epochs (`AdamW`, `lr = 3e-3`, `weight_decay = 1e-4`, cosine learning-rate decay, random horizontal-flip augmentation) across **Cross-Entropy** and **all 10 geometric losses**, and evaluate every model on the held-out CIFAR-100 test set using:
+1. **Top-1 Fine Accuracy** (`100` classes, random chance = `1.0%`)
+2. **Top-5 Fine Accuracy** (`100` classes, random chance = `5.0%`)
+3. **20-Superclass Accuracy** (`20` official CIFAR-100 semantic superclasses, random chance = `5.0%`)
+
+### Key Structural Predictions to Watch
+- **1D Scalar Band Bottleneck (`Curvature`, `Volume`, `Anisotropy`, `Eccentricity`)**: All four map the 2D tangent slice to a single 1D scalar invariant; squeezing 100 visual classes into 100 ordered 1D bands inevitably triggers the Intermediate-Value-Theorem overlap (`~1%` Top-1).
+- **High-DOF Manifold Scaling (`Bures–Wasserstein`, `Hyperboloid DeWitt`, `Beltrami Shear`, `Grassmannian`, `Plücker`, `Discrete Turning`)**: Lifting the readout to multi-fiber $(\mathrm{Sym}^+_2)^{16}$, product Poincaré disks $\mathbb{D}^{16}$, or $\mathrm{Gr}(2, 200)$ / $\Lambda^2\mathbb{R}^{200}$ lets purely differential-geometric CNNs scale cleanly to 100-class vision—even without any pre-assigned prototypes (**Discrete Turning**) or with a **3× narrower head** than Cross-Entropy (**Bures–Wasserstein** & **DeWitt** at `d_L = 32`)!
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+BAND_MARGIN = 0.05
+BAND_CENTERS = 2.0 * BAND_MARGIN * (torch.arange(C_CLASSES, dtype=torch.float32) - 0.5 * (C_CLASSES - 1))
+ECC_BASE_OFFSET = 0.10
+ECC_CENTERS = ECC_BASE_OFFSET + 2.0 * BAND_MARGIN * torch.arange(C_CLASSES, dtype=torch.float32)
+CURV_CLIP = 15.0
+
+# (key, display_label, family, out_dim, color, stencil_label)
+METHOD_SPECS = [
+    ("ce",       "1. Cross-Entropy Baseline",        "Baseline",  100,             "#1f77b4", "1N"),
+    ("curv",     "2. Gaussian Curvature (1D)",       "1D Scalar", 16,              "#8c564b", "7N"),
+    ("vol",      "3. Volume-Element (1D)",           "1D Scalar", 16,              "#2ca02c", "3N"),
+    ("aniso",    "4. Metric Anisotropy (1D)",        "1D Scalar", 16,              "#ff7f0e", "3N"),
+    ("ecc",      "5. Spectral Eccentricity (1D)",    "1D Scalar", 16,              "#bcbd22", "3N"),
+    ("bw",       "6. Bures-Wasserstein (16-fib)",    "Manifold",  2 * BW_FIBERS,   "#9467bd", "3N"),
+    ("dewitt",   "7. Hyperboloid DeWitt (16-fib)",   "Manifold",  2 * DW_FIBERS,   "#e377c2", "3N"),
+    ("beltrami", "8. Beltrami Shear (16-fib)",       "Manifold",  4 * BELT_FIBERS, "#393b79", "3N"),
+    ("grass",    "9. Grassmannian Gauss Map",        "Manifold",  2 * C_CLASSES,   "#d62728", "3N"),
+    ("plucker",  "10. Plucker Bivector",             "Manifold",  2 * C_CLASSES,   "#17becf", "3N"),
+    ("turning",  "11. Discrete Gauss Turning",       "Manifold",  2 * C_CLASSES,   "#006d2c", "3N"),
+]
+
+SHORT_NAMES = {
+    "ce": "Cross-Entropy",
+    "curv": "Gaussian Curv.",
+    "vol": "Volume-Elem.",
+    "aniso": "Anisotropy",
+    "ecc": "Spectral Ecc.",
+    "bw": "Bures-Wass.",
+    "dewitt": "DeWitt SPD",
+    "beltrami": "Beltrami Shear",
+    "grass": "Grassmannian",
+    "plucker": "Plucker Biv.",
+    "turning": "Gauss Turning",
+}
+
+turning_centroids_cache = {}
+
+def compute_cifar_loss(kind: str, mdl: nn.Module, xb: torch.Tensor, yb: torch.Tensor, use_fd_flag: bool = USE_FD) -> torch.Tensor:
+    if kind == "ce":
+        return nn.CrossEntropyLoss()(mdl(xb), yb)
+    if kind == "curv":
+        g, K = compute_2d_slice_curvature(mdl, xb, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_CURV_STEP)
+        return curvature_margin_loss(
+            K, yb, g, margin=BAND_MARGIN, lambda_vol=0.005, lambda_iso=0.002, k_clip=CURV_CLIP, n_classes=C_CLASSES
+        )[0]
+    if kind == "vol":
+        g = compute_2d_slice_metric(mdl, xb, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=use_fd_flag, h=FD_STEP)
+        return volume_contrastive_loss(g, yb, margin=BAND_MARGIN, lambda_iso=0.002, n_classes=C_CLASSES)[0]
+    if kind == "aniso":
+        g = compute_2d_slice_metric(mdl, xb, frame_2d=FRAME_2D, metric_mode="graph", use_fd=use_fd_flag, h=FD_STEP)
+        return anisotropy_margin_loss(g, yb, margin=BAND_MARGIN, lambda_vol=0.002, n_classes=C_CLASSES)[0]
+    if kind == "ecc":
+        return spectral_eccentricity_loss(
+            mdl, xb, yb, frame_2d=FRAME_2D, metric_mode="euclidean",
+            use_fd=use_fd_flag, h=FD_STEP, margin=BAND_MARGIN, base_offset=ECC_BASE_OFFSET,
+            lambda_vol=0.002, n_classes=C_CLASSES,
+        )[0]
+    if kind == "bw":
+        return bures_wasserstein_loss(
+            mdl, xb, yb, PROTOS_BW, frame_2d=FRAME_2D, metric_mode="euclidean",
+            use_fd=use_fd_flag, h=FD_STEP, temperature=5.0, anchor_weight=0.05,
+        )[0]
+    if kind == "dewitt":
+        return log_fiber_dewitt_loss(
+            mdl, xb, yb, DW_FIBERS, FRAME_2D, PROTOS_DW_S, PROTOS_DW_U,
+            m_neg=C_CLASSES - 1, temperature=1.0, anchor_weight=0.05,
+            h=FD_STEP, use_fd=use_fd_flag, metric_mode="graph",
+        )[0]
+    if kind == "beltrami":
+        return beltrami_shear_loss(
+            mdl, xb, yb, PROTOS_BELT, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_STEP,
+            temperature=0.40, anchor_weight=0.02, lambda_reg=0.001,
+        )[0]
+    if kind == "grass":
+        return grassmann_gauss_map_loss(
+            mdl, xb, yb, PROTOS_GRASS, frame_2d=FRAME_2D, graph_embed=False,
+            use_fd=use_fd_flag, h=FD_STEP, temperature=14.0, anchor_weight=0.10, lambda_reg=0.001,
+        )[0]
+    if kind == "plucker":
+        return plucker_bivector_loss(
+            mdl, xb, yb, PROTOS_PLUCKER, frame_2d=FRAME_2D, graph_embed=False,
+            use_fd=use_fd_flag, h=FD_STEP, temperature=14.0, anchor_weight=0.10, lambda_reg=0.001,
+        )[0]
+    if kind == "turning":
+        return discrete_gauss_turning_loss(
+            mdl, xb, yb, frame_2d=FRAME_2D, graph_embed=False, use_fd=use_fd_flag, h=FD_STEP,
+            temperature=12.0, flat_weight=0.25, lambda_reg=0.001,
+        )[0]
+    raise ValueError(kind)
+
+def predict_class_scores(
+    kind: str,
+    mdl: nn.Module,
+    xb: torch.Tensor,
+    use_fd_flag: bool = USE_FD,
+    centroids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    # Return (N, 100) higher-is-better class similarity/logit scores for Top-1 / Top-5 evaluation.
+    with torch.no_grad():
+        if kind == "ce":
+            return mdl(xb)
+        if kind == "curv":
+            _, K = compute_2d_slice_curvature(mdl, xb, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_CURV_STEP)
+            K_b = CURV_CLIP * torch.tanh(K / CURV_CLIP)
+            return -torch.abs(K_b[:, None] - BAND_CENTERS[None, :])
+        if kind == "vol":
+            g = compute_2d_slice_metric(mdl, xb, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=use_fd_flag, h=FD_STEP)
+            lv = 0.5 * torch.log(torch.clamp(torch.linalg.det(g), min=1e-8))
+            return -torch.abs(lv[:, None] - BAND_CENTERS[None, :])
+        if kind == "aniso":
+            g = compute_2d_slice_metric(mdl, xb, frame_2d=FRAME_2D, metric_mode="graph", use_fd=use_fd_flag, h=FD_STEP)
+            lr_ = torch.log(torch.clamp(g[:, 0, 0], min=1e-8) / torch.clamp(g[:, 1, 1], min=1e-8))
+            return -torch.abs(lr_[:, None] - BAND_CENTERS[None, :])
+        if kind == "ecc":
+            g = compute_2d_slice_metric(mdl, xb, frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=use_fd_flag, h=FD_STEP)
+            psi_ecc = compute_spectral_eccentricity(g)
+            return -torch.abs(psi_ecc[:, None] - ECC_CENTERS[None, :])
+        if kind == "bw":
+            J_Q = compute_2d_slice_jacobian(mdl, xb, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_STEP)
+            J_f = J_Q.reshape(xb.shape[0], BW_FIBERS, 2, 2)
+            eye2 = torch.eye(2, dtype=xb.dtype)[None, None, :, :]
+            g_fib = torch.einsum("nkai,nkaj->nkij", J_f, J_f) + 1e-6 * eye2
+            return -compute_bures_wasserstein_dist_sq(g_fib, PROTOS_BW)
+        if kind == "dewitt":
+            s_g, u_g = fiber_hyperboloid_coords(mdl, xb, DW_FIBERS, FRAME_2D, h=FD_STEP, metric_mode="graph", use_fd=use_fd_flag)
+            return -hyperboloid_dewitt_dist_sq(s_g[:, None, :], u_g[:, None, :, :], PROTOS_DW_S[None, :, :], PROTOS_DW_U[None, :, :, :])
+        if kind == "beltrami":
+            mu, _ = _compute_beltrami_for_prototypes(mdl, xb, PROTOS_BELT, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_STEP)
+            return -compute_poincare_dist_sq(mu, PROTOS_BELT)
+        if kind == "grass":
+            U, _ = compute_gauss_map_frame(mdl, xb, frame_2d=FRAME_2D, graph_embed=False, use_fd=use_fd_flag, h=FD_STEP)
+            return -compute_grassmann_chordal_dist_sq(U, PROTOS_GRASS)
+        if kind == "plucker":
+            J_Q = compute_2d_slice_jacobian(mdl, xb, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_STEP)
+            return compute_plucker_bivector_cos(J_Q, PROTOS_PLUCKER)
+        if kind == "turning":
+            U, _ = compute_gauss_map_frame(mdl, xb, frame_2d=FRAME_2D, graph_embed=False, use_fd=use_fd_flag, h=FD_STEP)
+            c_use = turning_centroids_cache["turning"] if centroids is None else centroids
+            return -compute_grassmann_chordal_dist_sq(U, c_use)
+        raise ValueError(kind)
+
+def evaluate_dataset_metrics(
+    kind: str,
+    mdl: nn.Module,
+    X_in: torch.Tensor,
+    y_in: torch.Tensor,
+    eval_bs: int = 256,
+    centroids: torch.Tensor | None = None,
+):
+    scores_list = []
+    with torch.no_grad():
+        for i in range(0, X_in.shape[0], eval_bs):
+            scores_list.append(
+                predict_class_scores(kind, mdl, X_in[i : i + eval_bs], use_fd_flag=USE_FD, centroids=centroids)
+            )
+    scores = torch.cat(scores_list, dim=0)
+    top1_preds = scores.argmax(dim=-1)
+    top1 = (top1_preds == y_in).float().mean().item() * 100.0
+    top5_idx = torch.topk(scores, k=5, dim=-1).indices
+    top5 = (top5_idx == y_in[:, None]).any(dim=-1).float().mean().item() * 100.0
+    coarse_acc = (FINE_TO_COARSE[top1_preds] == FINE_TO_COARSE[y_in]).float().mean().item() * 100.0
+    return top1, top5, coarse_acc, scores
+
+trained_cnns = {}
+histories = {}
+summary_rows = {}
+test_scores_all = {}
+
+eval_check_epochs = sorted(set(list(range(0, EPOCHS, max(2, EPOCHS // 10))) + [EPOCHS - 1]))
+
+for key, label, family, out_d, col, stencil in METHOD_SPECS:
+    mdl = SimpleCifarCNN(out_dim=out_d, channels=CNN_CHANNELS, seed=SEED)
+    opt = torch.optim.AdamW(mdl.parameters(), lr=3e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
+    g_perm = torch.Generator().manual_seed(SEED)
+
+    loss_hist, top1_hist, top5_hist, ep_hist = [], [], [], []
+    t_train_start = time.perf_counter()
+    for ep in range(EPOCHS):
+        perm = torch.randperm(X_train.shape[0], generator=g_perm)
+        ep_loss = 0.0
+        n_batches = 0
+        for i in range(0, X_train.shape[0], BATCH_SIZE):
+            idx = perm[i : i + BATCH_SIZE]
+            xb, yb = X_train[idx], y_train[idx]
+            flip_mask = torch.rand(xb.shape[0], generator=g_perm) < 0.5
+            if flip_mask.any():
+                xb = xb.clone()
+                xb[flip_mask] = torch.flip(xb[flip_mask], dims=[-1])
+            opt.zero_grad(set_to_none=True)
+            loss = compute_cifar_loss(key, mdl, xb, yb, use_fd_flag=USE_FD)
+            loss.backward()
+            if key == "curv":
+                torch.nn.utils.clip_grad_norm_(mdl.parameters(), 5.0)
+            opt.step()
+            ep_loss += loss.item()
+            n_batches += 1
+        sched.step()
+        loss_hist.append(ep_loss / max(n_batches, 1))
+        if ep in eval_check_epochs:
+            c_ep = None
+            if key == "turning":
+                c_ep = fit_grassmann_class_centroids(
+                    mdl, X_train[:2500], y_train[:2500], C_CLASSES,
+                    frame_2d=FRAME_2D, graph_embed=False, use_fd=USE_FD, h=FD_STEP,
+                )
+            t1, t5, _, _ = evaluate_dataset_metrics(key, mdl, X_test[:2000], y_test[:2000], centroids=c_ep)
+            top1_hist.append(t1)
+            top5_hist.append(t5)
+            ep_hist.append(ep + 1)
+
+    t_train_total = time.perf_counter() - t_train_start
+
+    c_final = None
+    if key == "turning":
+        c_final = fit_grassmann_class_centroids(
+            mdl, X_train, y_train, C_CLASSES,
+            frame_2d=FRAME_2D, graph_embed=False, use_fd=USE_FD, h=FD_STEP,
+        )
+        turning_centroids_cache["turning"] = c_final
+
+    te_top1, te_top5, te_coarse, te_scores = evaluate_dataset_metrics(key, mdl, X_test, y_test, centroids=c_final)
+    tr_top1, _, _, _ = evaluate_dataset_metrics(key, mdl, X_train[:2000], y_train[:2000], centroids=c_final)
+
+    trained_cnns[key] = mdl
+    histories[key] = {"loss": loss_hist, "top1": top1_hist, "top5": top5_hist, "ep": ep_hist}
+    test_scores_all[key] = te_scores
+    summary_rows[key] = {
+        "label": label,
+        "family": family,
+        "stencil": stencil,
+        "out_dim": out_d,
+        "params": sum(p.numel() for p in mdl.parameters()),
+        "train_top1": tr_top1,
+        "test_top1": te_top1,
+        "test_top5": te_top5,
+        "test_coarse": te_coarse,
+        "train_time_s": t_train_total,
+        "sec_per_ep": t_train_total / EPOCHS,
+        "color": col,
+    }
+
+print(
+    f"{'Method':<33} | {'Family':<9} | {'FD':>2} | {'d_L':>3} | {'Params':>7} | "
+    f"{'Tr Top1':>7} | {'Te Top1':>7} | {'Te Top5':>7} | {'20-Sup':>7} | {'Train Time':>10}"
+)
+print("-" * 122)
+for key, _, _, _, _, _ in METHOD_SPECS:
+    r = summary_rows[key]
+    print(
+        f"{r['label']:<33} | {r['family']:<9} | {r['stencil']:>2} | {r['out_dim']:3d} | {r['params']:7d} | "
+        f"{r['train_top1']:6.2f}% | {r['test_top1']:6.2f}% | {r['test_top5']:6.2f}% | "
+        f"{r['test_coarse']:6.2f}% | {r['train_time_s']:8.1f} s"
+    )
+
+fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.4), gridspec_kw={"width_ratios": [1.0, 1.05, 1.35]})
+for key, _, fam, _, col, _ in METHOD_SPECS:
+    ls = "--" if key == "ce" else (":" if fam == "1D Scalar" else "-")
+    mk = "s" if fam == "1D Scalar" else "o"
+    axes[0].plot(range(1, EPOCHS + 1), histories[key]["loss"], color=col, ls=ls, lw=1.9, label=SHORT_NAMES[key])
+    axes[1].plot(
+        histories[key]["ep"], histories[key]["top1"], marker=mk, color=col, ls=ls, lw=1.9, ms=3.8,
+        label=f"{SHORT_NAMES[key]} ({summary_rows[key]['test_top1']:.1f}%)",
+    )
+
+axes[0].set_yscale("log")
+axes[0].set_xlabel("Epoch")
+axes[0].set_ylabel("Training Loss (log scale)")
+axes[0].set_title(f"CIFAR-100 Training Loss ({EPOCHS} Epochs, USE_FD={USE_FD})")
+axes[0].legend(fontsize=7.0, ncol=2, loc="best", framealpha=0.92)
+axes[0].grid(alpha=0.3, which="both")
+
+max_top1 = max(summary_rows[k[0]]["test_top1"] for k in METHOD_SPECS)
+axes[1].axhline(1.0, color="k", ls=":", lw=1.0, alpha=0.7)
+axes[1].set_ylim(0.0, max_top1 + 9.0)
+axes[1].set_xlabel("Epoch")
+axes[1].set_ylabel("Test Top-1 Accuracy (%)")
+axes[1].set_title("CIFAR-100 100-Class Top-1 Learning Curves")
+axes[1].legend(fontsize=6.8, ncol=2, loc="upper left", framealpha=0.92)
+axes[1].grid(alpha=0.3)
+
+x_idx = np.arange(len(METHOD_SPECS))
+bw_bar = 0.27
+t1_vals = [summary_rows[k[0]]["test_top1"] for k in METHOD_SPECS]
+t5_vals = [summary_rows[k[0]]["test_top5"] for k in METHOD_SPECS]
+sc_vals = [summary_rows[k[0]]["test_coarse"] for k in METHOD_SPECS]
+axes[2].bar(x_idx - bw_bar, t1_vals, width=bw_bar, color="#1f77b4", edgecolor="k", lw=0.6, alpha=0.9, label="Top-1 (100-way)")
+axes[2].bar(x_idx, sc_vals, width=bw_bar, color="#ff7f0e", edgecolor="k", lw=0.6, alpha=0.88, label="Superclass (20-way)")
+axes[2].bar(x_idx + bw_bar, t5_vals, width=bw_bar, color="#2ca02c", edgecolor="k", lw=0.6, alpha=0.85, label="Top-5 (100-way)")
+axes[2].axvline(0.5, color="gray", ls="--", lw=1.0, alpha=0.65)
+axes[2].axvline(4.5, color="gray", ls="--", lw=1.0, alpha=0.65)
+axes[2].set_ylim(0.0, max(t5_vals) * 1.16)
+axes[2].text(2.5, max(t5_vals) * 0.72, "1D Scalar Bands", ha="center", fontsize=8.0, color="#555555", fontweight="bold")
+axes[2].text(7.5, max(t5_vals) * 1.04, "High-DOF Manifolds", ha="center", fontsize=8.0, color="#222222", fontweight="bold")
+axes[2].set_xticks(x_idx)
+axes[2].set_xticklabels([SHORT_NAMES[k[0]] for k in METHOD_SPECS], rotation=32, ha="right", fontsize=8.0)
+axes[2].set_ylabel("Held-Out Test Accuracy (%)")
+axes[2].set_title("Final CIFAR-100 Accuracy Breakdown (All 11 Methods)")
+axes[2].legend(fontsize=7.8, loc="upper left", framealpha=0.92)
+axes[2].grid(axis="y", alpha=0.3)
+
+plt.suptitle("CIFAR-100 Classification Performance: Simple CNN Across Cross-Entropy & All 10 Geometric Losses", y=1.03, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Training & Inference Compute Time and Memory Benchmark (`USE_FD=True` vs. `USE_FD=False`)
+
+### What This Experiment Does
+We benchmark **both training (`forward + backward`) and inference (`torch.no_grad()` prediction)** across all **11** CNN objectives using `torch.profiler` (`profile_memory=True`) and wall-clock timing:
+- **Primary mode (`USE_FD=True`, 1st-Order Finite Differences)** at `batch_size = 128`:
+  - `1N` forward pass for **Cross-Entropy**
+  - `3N` forward stencil for all **9** 1st-spatial-order geometric losses
+  - `7N` central stencil for **Gaussian Curvature** (evaluating 2nd spatial derivatives via pure 1st-order parameter autograd!)
+- **Exact Symbolic 2D-Slice AD (`USE_FD=False`)** normalized per `128` images:
+  - `batch_size = 32` for the 9 2nd-order `vmap(jacfwd)` losses
+  - `batch_size = 8` for **Gaussian Curvature** (exact **3rd-order** `vmap(jacfwd(jacfwd))` backward pass!)
+
+### How to Interpret the $2 \times 2$ Compute & Memory Dashboard
+- Notice the crisp three-tier FD hierarchy: **`1N` Cross-Entropy** vs. **`~3N` 1st-order metric/Gauss-map losses** vs. **`~7N` 2nd-order Gaussian Curvature**—all completely independent of the image dimensionality $d_0 = 3{,}072$!
+- Compare **FD vs. Exact AD**: switching from `3N` FD to exact `vmap(jacfwd)` costs a large constant-factor multiplier on 4D convolutions, while exact 3rd-order `vmap(jacfwd(jacfwd))` for **Gaussian Curvature** jumps by an order of magnitude in both latency and memory—demonstrating why the `7N` FD stencil (and `3N` 1st-order manifold alternatives like **Discrete Gauss Turning**) is indispensable for deep vision networks.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+from torch.profiler import profile, ProfilerActivity
+
+PROF_BS_FD = 128
+PROF_BS_AD = 32
+PROF_BS_AD_CURV = 8
+X_prof_fd, y_prof_fd = X_train[:PROF_BS_FD], y_train[:PROF_BS_FD]
+X_prof_ad, y_prof_ad = X_train[:PROF_BS_AD], y_train[:PROF_BS_AD]
+X_prof_curv, y_prof_curv = X_train[:PROF_BS_AD_CURV], y_train[:PROF_BS_AD_CURV]
+
+def profile_cnn_train(kind: str, mdl: nn.Module, xb: torch.Tensor, yb: torch.Tensor, use_fd_flag: bool, n_rep: int):
+    mdl.zero_grad(set_to_none=True)
+    compute_cifar_loss(kind, mdl, xb, yb, use_fd_flag=use_fd_flag).backward()
+
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+        mdl.zero_grad(set_to_none=True)
+        compute_cifar_loss(kind, mdl, xb, yb, use_fd_flag=use_fd_flag).backward()
+    mem_mb = sum(e.cpu_memory_usage for e in prof.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+
+    t0 = time.perf_counter()
+    for _ in range(n_rep):
+        mdl.zero_grad(set_to_none=True)
+        compute_cifar_loss(kind, mdl, xb, yb, use_fd_flag=use_fd_flag).backward()
+    ms = (time.perf_counter() - t0) * 1000.0 / n_rep
+    scale = float(PROF_BS_FD) / float(xb.shape[0])
+    return ms * scale, mem_mb * scale, (xb.shape[0] / (ms / 1000.0))
+
+def profile_cnn_infer(kind: str, mdl: nn.Module, xb: torch.Tensor, use_fd_flag: bool, n_rep: int):
+    with torch.no_grad():
+        _ = predict_class_scores(kind, mdl, xb, use_fd_flag=use_fd_flag)
+        with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+            _ = predict_class_scores(kind, mdl, xb, use_fd_flag=use_fd_flag)
+        mem_mb = sum(e.cpu_memory_usage for e in prof.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+
+        t0 = time.perf_counter()
+        for _ in range(n_rep):
+            _ = predict_class_scores(kind, mdl, xb, use_fd_flag=use_fd_flag)
+        ms = (time.perf_counter() - t0) * 1000.0 / n_rep
+    scale = float(PROF_BS_FD) / float(xb.shape[0])
+    return ms * scale, mem_mb * scale, (xb.shape[0] / (ms / 1000.0))
+
+bench_train = {"fd": {}, "ad": {}}
+bench_infer = {"fd": {}, "ad": {}}
+
+for key, _, _, _, _, _ in METHOD_SPECS:
+    mdl = trained_cnns[key]
+    bench_train["fd"][key] = profile_cnn_train(key, mdl, X_prof_fd, y_prof_fd, True, n_rep=3 if key == "curv" else 4)
+    bench_infer["fd"][key] = profile_cnn_infer(key, mdl, X_prof_fd, True, n_rep=4 if key == "curv" else 6)
+    if key != "ce":
+        xb_a, yb_a = (X_prof_curv, y_prof_curv) if key == "curv" else (X_prof_ad, y_prof_ad)
+        n_r = 1 if key == "curv" else 2
+        bench_train["ad"][key] = profile_cnn_train(key, mdl, xb_a, yb_a, False, n_rep=n_r)
+        bench_infer["ad"][key] = profile_cnn_infer(key, mdl, xb_a, False, n_rep=n_r)
+
+ce_tr_ms, ce_tr_mb, ce_tr_ips = bench_train["fd"]["ce"]
+ce_in_ms, ce_in_mb, ce_in_ips = bench_infer["fd"]["ce"]
+
+print(f"=== TRAINING Step Benchmark (normalized to {PROF_BS_FD} images/batch) ===")
+print(f"{'Method':<18} | {'FD':>2} | {'FD ms':>8} | {'FD img/s':>9} | {'FD MB':>8} | {'vs CE':>6} | {'AD ms':>9} | {'AD MB':>9} | {'AD/FD':>7}")
+print("-" * 100)
+for key, _, _, _, _, st in METHOD_SPECS:
+    f_ms, f_mb, f_ips = bench_train["fd"][key]
+    if key == "ce":
+        print(f"{SHORT_NAMES[key]:<18} | {st:>2} | {f_ms:8.1f} | {f_ips:9.0f} | {f_mb:8.1f} | {'1.00x':>6} | {'--':>9} | {'--':>9} | {'--':>7}")
+    else:
+        a_ms, a_mb, _ = bench_train["ad"][key]
+        print(f"{SHORT_NAMES[key]:<18} | {st:>2} | {f_ms:8.1f} | {f_ips:9.0f} | {f_mb:8.1f} | {f_ms/ce_tr_ms:5.2f}x | {a_ms:9.1f} | {a_mb:9.1f} | {a_ms/f_ms:6.2f}x")
+
+print(f"\n=== INFERENCE Batch Benchmark (normalized to {PROF_BS_FD} images/batch) ===")
+print(f"{'Method':<18} | {'FD':>2} | {'FD ms':>8} | {'FD img/s':>9} | {'FD MB':>8} | {'vs CE':>6} | {'AD ms':>9} | {'AD MB':>9} | {'AD/FD':>7}")
+print("-" * 100)
+for key, _, _, _, _, st in METHOD_SPECS:
+    f_ms, f_mb, f_ips = bench_infer["fd"][key]
+    if key == "ce":
+        print(f"{SHORT_NAMES[key]:<18} | {st:>2} | {f_ms:8.1f} | {f_ips:9.0f} | {f_mb:8.1f} | {'1.00x':>6} | {'--':>9} | {'--':>9} | {'--':>7}")
+    else:
+        a_ms, a_mb, _ = bench_infer["ad"][key]
+        print(f"{SHORT_NAMES[key]:<18} | {st:>2} | {f_ms:8.1f} | {f_ips:9.0f} | {f_mb:8.1f} | {f_ms/ce_in_ms:5.2f}x | {a_ms:9.1f} | {a_mb:9.1f} | {a_ms/f_ms:6.2f}x")
+
+from matplotlib.patches import Patch
+
+fig, axes = plt.subplots(2, 2, figsize=(18.0, 9.2))
+all_keys = [m[0] for m in METHOD_SPECS]
+x_pos = np.arange(len(all_keys))
+w = 0.38
+fd_bar_colors = ["#1f77b4" if k == "ce" else ("#ff7f0e" if k == "curv" else "#2ca02c") for k in all_keys]
+bar_legend_handles = [
+    Patch(facecolor="#1f77b4", edgecolor="k", label="CE Baseline (1N)"),
+    Patch(facecolor="#2ca02c", edgecolor="k", label="1st-Order 3N FD (9 losses)"),
+    Patch(facecolor="#ff7f0e", edgecolor="k", label="2nd-Order 7N FD (Curvature)"),
+    Patch(facecolor="#d62728", edgecolor="k", label="Exact Symbolic AD (2nd / 3rd order)"),
+]
+
+for row_i, (b_dict, phase_lbl, ce_ms_ref, ce_mb_ref) in enumerate([
+    (bench_train, "Training (Forward + Backward)", ce_tr_ms, ce_tr_mb),
+    (bench_infer, "Inference (No-Grad Prediction)", ce_in_ms, ce_in_mb),
+]):
+    fd_ms_arr = [b_dict["fd"][k][0] for k in all_keys]
+    ad_ms_arr = [np.nan if k == "ce" else b_dict["ad"][k][0] for k in all_keys]
+    fd_mb_arr = [b_dict["fd"][k][1] for k in all_keys]
+    ad_mb_arr = [np.nan if k == "ce" else b_dict["ad"][k][1] for k in all_keys]
+
+    ax_t = axes[row_i, 0]
+    ax_t.bar(x_pos - w / 2, fd_ms_arr, width=w, color=fd_bar_colors, edgecolor="k", lw=0.6, alpha=0.88)
+    ax_t.bar(x_pos[1:] + w / 2, ad_ms_arr[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
+    ax_t.axhline(ce_ms_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_t.set_yscale("log")
+    ax_t.set_xticks(x_pos)
+    ax_t.set_xticklabels([SHORT_NAMES[k] for k in all_keys], rotation=28, ha="right", fontsize=8.2)
+    ax_t.set_ylabel(f"Latency (ms / {PROF_BS_FD} imgs, log)")
+    ax_t.set_title(f"{phase_lbl} — Compute Time")
+    ax_t.legend(handles=bar_legend_handles, fontsize=7.3, ncol=2, loc="upper right", framealpha=0.92)
+    ax_t.grid(axis="y", alpha=0.3, which="both")
+
+    ax_m = axes[row_i, 1]
+    ax_m.bar(x_pos - w / 2, fd_mb_arr, width=w, color=fd_bar_colors, edgecolor="k", lw=0.6, alpha=0.88)
+    ax_m.bar(x_pos[1:] + w / 2, ad_mb_arr[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
+    ax_m.axhline(ce_mb_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_m.set_yscale("log")
+    ax_m.set_xticks(x_pos)
+    ax_m.set_xticklabels([SHORT_NAMES[k] for k in all_keys], rotation=28, ha="right", fontsize=8.2)
+    ax_m.set_ylabel(f"Memory (MB / {PROF_BS_FD} imgs, log)")
+    ax_m.set_title(f"{phase_lbl} — Memory Allocation")
+    ax_m.legend(handles=bar_legend_handles, fontsize=7.3, ncol=2, loc="upper right", framealpha=0.92)
+    ax_m.grid(axis="y", alpha=0.3, which="both")
+
+plt.suptitle(f"CIFAR-100 CNN Compute & Memory Across All 11 Methods: Training vs. Inference (Normalized to {PROF_BS_FD} Images)", y=1.01, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Accuracy–Compute–Memory Pareto Frontiers & 20-Superclass Breakdown
+
+### What This Experiment Does
+1. **Training & Inference Pareto Frontiers (Top Figure)**: Plots CIFAR-100 Test Top-1 Accuracy against FD Training Latency (log scale, left) and FD Inference Throughput (log scale, right) across all **11** methods, with bubble area proportional to batch memory allocation (`MB / 128 imgs`).
+2. **20-Superclass Semantic Heatmap (Bottom Figure)**: Compares all **7 viable multiclass models**—`Cross-Entropy`, `Bures–Wasserstein`, `Hyperboloid DeWitt`, `Beltrami Shear`, `Grassmannian Gauss Map`, `Plücker Bivector`, and `Discrete Gauss Turning`—across all 20 official CIFAR-100 superclasses.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# Figure 3A: Training & Inference Pareto Frontiers (all 11 methods, log-x for clean 1N / 3N / 7N separation)
+fig, axes = plt.subplots(1, 2, figsize=(17.5, 6.0))
+
+# Carefully spaced annotation offsets (dx, dy in points) with thin leader lines for zero label overlap
+tr_offsets = {
+    "ce":       (14,    2),
+    "curv":     (-48,  22),
+    "vol":      (12,  -22),
+    "aniso":    (-22,  32),
+    "ecc":      (-82, -16),
+    "bw":       (-88,  14),
+    "dewitt":   (20,  -20),
+    "beltrami": (-88, -18),
+    "grass":    (-84,  12),
+    "plucker":  (20,    6),
+    "turning":  (22,   12),
+}
+in_offsets = {
+    "ce":       (-108,  10),
+    "curv":     (12,   22),
+    "vol":      (16,   22),
+    "aniso":    (-86,  24),
+    "ecc":      (-64, -18),
+    "bw":       (16,   14),
+    "dewitt":   (-78, -22),
+    "beltrami": (-74,  16),
+    "grass":    (-86,  14),
+    "plucker":  (-92,   4),
+    "turning":  (20,  -16),
+}
+arrow_kw = dict(arrowstyle="-", color="#666666", lw=0.75, alpha=0.8)
+
+for key, _, fam, _, col, _ in METHOD_SPECS:
+    r = summary_rows[key]
+    tr_ms, tr_mb, _ = bench_train["fd"][key]
+    in_ms, in_mb, in_ips = bench_infer["fd"][key]
+    mk = "^" if key == "ce" else ("s" if fam == "1D Scalar" else "o")
+
+    axes[0].scatter(
+        tr_ms, r["test_top1"], s=max(tr_mb * 0.13, 55.0), marker=mk,
+        color=col, edgecolors="k", lw=1.0, alpha=0.88,
+        label=f"{SHORT_NAMES[key]} ({tr_mb:.0f} MB)",
+    )
+    axes[0].annotate(
+        f"{SHORT_NAMES[key]} ({r['test_top1']:.1f}%)",
+        (tr_ms, r["test_top1"]),
+        textcoords="offset points", xytext=tr_offsets[key],
+        fontsize=7.6, fontweight="bold", arrowprops=arrow_kw,
+    )
+
+    axes[1].scatter(
+        in_ips, r["test_top1"], s=max(in_mb * 0.28, 55.0), marker=mk,
+        color=col, edgecolors="k", lw=1.0, alpha=0.88,
+        label=f"{SHORT_NAMES[key]} ({in_mb:.0f} MB)",
+    )
+    axes[1].annotate(
+        f"{SHORT_NAMES[key]} ({r['test_top1']:.1f}%)",
+        (in_ips, r["test_top1"]),
+        textcoords="offset points", xytext=in_offsets[key],
+        fontsize=7.6, fontweight="bold", arrowprops=arrow_kw,
+    )
+
+min_tr_ms = min(bench_train["fd"][k[0]][0] for k in METHOD_SPECS)
+max_tr_ms = max(bench_train["fd"][k[0]][0] for k in METHOD_SPECS)
+min_in_ips = min(bench_infer["fd"][k[0]][2] for k in METHOD_SPECS)
+max_in_ips = max(bench_infer["fd"][k[0]][2] for k in METHOD_SPECS)
+max_acc = max(summary_rows[k[0]]["test_top1"] for k in METHOD_SPECS)
+
+axes[0].set_xscale("log")
+axes[0].set_xlim(min_tr_ms * 0.72, max_tr_ms * 1.45)
+axes[0].set_ylim(-2.4, max_acc + 4.5)
+axes[0].set_xlabel(f"Training Latency (ms / {PROF_BS_FD} imgs, FD, log scale)")
+axes[0].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[0].set_title("Training Pareto: Accuracy vs. Latency (bubble area = MB)")
+axes[0].grid(alpha=0.3, which="both")
+axes[0].legend(fontsize=6.9, loc="center left", ncol=1, markerscale=0.55, framealpha=0.90)
+
+axes[1].set_xscale("log")
+axes[1].set_xlim(min_in_ips * 0.72, max_in_ips * 1.45)
+axes[1].set_ylim(-2.4, max_acc + 4.5)
+axes[1].set_xlabel("Inference Throughput (images / sec, FD, log scale)")
+axes[1].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[1].set_title("Inference Pareto: Accuracy vs. Throughput (bubble area = MB)")
+axes[1].grid(alpha=0.3, which="both")
+axes[1].legend(fontsize=6.9, loc="center right", ncol=1, markerscale=0.55, framealpha=0.90)
+
+plt.suptitle("Accuracy–Compute–Memory Pareto Frontiers Across All 11 Methods on CIFAR-100", y=1.02, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+
+# Figure 3B: 20-Superclass Accuracy Heatmap across all 7 viable multiclass methods
+viable_keys = ["ce", "bw", "dewitt", "beltrami", "grass", "plucker", "turning"]
+super_accs = np.zeros((20, len(viable_keys)), dtype=np.float64)
+y_te_coarse = FINE_TO_COARSE[y_test]
+for col_i, key in enumerate(viable_keys):
+    preds_f = test_scores_all[key].argmax(dim=-1)
+    preds_c = FINE_TO_COARSE[preds_f]
+    for sc in range(20):
+        mask = y_te_coarse == sc
+        super_accs[sc, col_i] = (preds_c[mask] == sc).float().mean().item() * 100.0
+
+fig, ax = plt.subplots(1, 1, figsize=(12.5, 6.6))
+vmax_hm = max(super_accs.max(), 45.0)
+im = ax.imshow(super_accs, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_hm)
+ax.set_xticks(range(len(viable_keys)))
+ax.set_xticklabels([SHORT_NAMES[k] for k in viable_keys], rotation=18, ha="right", fontsize=9.2)
+ax.set_yticks(range(20))
+ax.set_yticklabels(COARSE_NAMES, fontsize=8.5)
+ax.set_title("CIFAR-100 20-Superclass Accuracy Breakdown (%) — Cross-Entropy vs. All 6 High-DOF Geometric Manifolds", fontsize=11.5)
+for r_i in range(20):
+    for c_i in range(len(viable_keys)):
+        v = super_accs[r_i, c_i]
+        ax.text(c_i, r_i, f"{v:.1f}", ha="center", va="center", fontsize=7.6, color="white" if v > 0.58 * vmax_hm else "black")
+plt.colorbar(im, ax=ax, fraction=0.032, pad=0.02, label="Superclass Accuracy (%)")
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 4. Geometric Margin Diagnostics, 1D Band Crowding & Qualitative CIFAR-100 Gallery
+
+### What This Experiment Does
+1. **Decision Margin & 1D Overlap Diagnostics (Top $2 \times 4$ Grid)**:
+   - Displays Top-1 minus Top-2 score confidence margins on **correctly classified** (green) vs. **misclassified** (red) CIFAR-100 test images for **all six high-DOF manifold losses** (`Bures–Wasserstein`, `Hyperboloid DeWitt`, `Beltrami Shear`, `Grassmannian`, `Plücker Bivector`, `Discrete Gauss Turning`).
+   - Contrasts them against the overlapping 1D scalar distributions across 5 of 100 classes for **Volume-Element** ($\log\sqrt{\det g}$) and **Gaussian Curvature** ($K$), illustrating why 1D scalar invariants saturate on 100-class vision.
+2. **Qualitative Gallery (Bottom Row)**: Displays 8 held-out CIFAR-100 test images with ground-truth fine labels and predictions across Cross-Entropy and all six manifold classifiers.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(2, 4, figsize=(18.5, 7.2))
+margin_specs = [
+    ("bw", "Bures-Wasserstein (16-fib) Margin"),
+    ("dewitt", "Hyperboloid DeWitt (16-fib) Margin"),
+    ("beltrami", "Beltrami Shear (16-fib) Margin"),
+    ("grass", "Grassmannian Gauss Map Margin"),
+    ("plucker", "Plucker Bivector Margin"),
+    ("turning", "Discrete Gauss Turning Margin"),
+]
+flat_axes = axes.reshape(-1)
+for ax, (key, title_m) in zip(flat_axes[:6], margin_specs):
+    sc = test_scores_all[key]
+    top2 = torch.topk(sc, k=2, dim=-1).values
+    margins = (top2[:, 0] - top2[:, 1]).numpy()
+    correct = (sc.argmax(dim=-1) == y_test).numpy()
+    ax.hist(margins[correct], bins=24, density=True, alpha=0.65, color="#2ca02c", label=f"Correct ({correct.mean()*100:.1f}%)")
+    ax.hist(margins[~correct], bins=24, density=True, alpha=0.55, color="#d62728", label="Incorrect")
+    ax.set_xlabel("Top-1 minus Top-2 Score Gap")
+    ax.set_title(title_m, fontsize=9.5)
+    ax.legend(fontsize=7.8)
+    ax.grid(alpha=0.3)
+axes[0, 0].set_ylabel("Density")
+axes[1, 0].set_ylabel("Density")
+
+# 1D Volume & Gaussian Curvature overlap diagnostics across 5 sample classes
+sample_cids = [0, 25, 50, 75, 99]
+sample_cols = ["#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#d62728"]
+with torch.no_grad():
+    g_v = compute_2d_slice_metric(trained_cnns["vol"], X_test[:1500], frame_2d=FRAME_2D, metric_mode="euclidean", eps=1e-6, use_fd=USE_FD, h=FD_STEP)
+    lv_v = (0.5 * torch.log(torch.clamp(torch.linalg.det(g_v), min=1e-8))).numpy()
+    _, K_v = compute_2d_slice_curvature(trained_cnns["curv"], X_test[:1500], frame_2d=FRAME_2D, use_fd=USE_FD, h=FD_CURV_STEP)
+    K_bv = (CURV_CLIP * torch.tanh(K_v / CURV_CLIP)).numpy()
+
+for cid, ccol in zip(sample_cids, sample_cols):
+    mask_c = (y_test[:1500] == cid).numpy()
+    flat_axes[6].hist(lv_v[mask_c], bins=16, alpha=0.45, color=ccol, label=f"Class {cid}")
+    flat_axes[7].hist(K_bv[mask_c], bins=16, alpha=0.45, color=ccol, label=f"Class {cid}")
+
+flat_axes[6].set_xlabel(r"$\log\sqrt{\det g_{\mathrm{slice}}(x)}$")
+flat_axes[6].set_title("Volume-Element: 1D Band Overlap (5/100)", fontsize=9.3)
+flat_axes[6].legend(fontsize=7.0)
+flat_axes[6].grid(alpha=0.3)
+
+flat_axes[7].set_xlabel(r"Bounded Curvature $K_{\mathrm{clip}}\tanh(K/K_{\mathrm{clip}})$")
+flat_axes[7].set_title("Gaussian Curvature: 1D Band Overlap (5/100)", fontsize=9.3)
+flat_axes[7].legend(fontsize=7.0)
+flat_axes[7].grid(alpha=0.3)
+
+plt.suptitle("High-DOF Geometric Confidence Margins vs. 1D Scalar Band Crowding on CIFAR-100", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+# Qualitative gallery of 8 held-out CIFAR-100 test images
+pred_map = {k: test_scores_all[k].argmax(dim=-1) for k in ["ce", "bw", "dewitt", "beltrami", "grass", "plucker", "turning"]}
+agreed_ok = torch.nonzero(
+    (pred_map["ce"] == y_test) & (pred_map["grass"] == y_test) & (pred_map["plucker"] == y_test) & (pred_map["turning"] == y_test),
+    as_tuple=False,
+).reshape(-1)
+geom_wins = torch.nonzero(
+    (pred_map["ce"] != y_test) & ((pred_map["grass"] == y_test) | (pred_map["plucker"] == y_test) | (pred_map["turning"] == y_test) | (pred_map["bw"] == y_test)),
+    as_tuple=False,
+).reshape(-1)
+pick = torch.cat([agreed_ok[:4], geom_wins[:4], torch.arange(8)])[:8].tolist()
+
+fig, axes = plt.subplots(1, 8, figsize=(19.0, 3.8))
+for ax, idx in zip(axes, pick):
+    img = np.clip(X_test[idx].numpy() * std_rgb + mean_rgb, 0.0, 1.0).transpose(1, 2, 0)
+    ax.imshow(img)
+    gt = FINE_NAMES[int(y_test[idx].item())]
+    lines = [
+        f"GT: {gt}",
+        f"CE: {FINE_NAMES[int(pred_map['ce'][idx].item())]}",
+        f"BW: {FINE_NAMES[int(pred_map['bw'][idx].item())]}",
+        f"DW: {FINE_NAMES[int(pred_map['dewitt'][idx].item())]}",
+        f"Bl: {FINE_NAMES[int(pred_map['beltrami'][idx].item())]}",
+        f"Gr: {FINE_NAMES[int(pred_map['grass'][idx].item())]}",
+        f"Pl: {FINE_NAMES[int(pred_map['plucker'][idx].item())]}",
+        f"Tu: {FINE_NAMES[int(pred_map['turning'][idx].item())]}",
+    ]
+    ax.set_title("\n".join(lines), fontsize=6.6)
+    ax.axis("off")
+
+plt.suptitle("Sample Held-Out CIFAR-100 Predictions (GT vs. CE & All 6 High-DOF Geometric Manifolds)", y=1.08, fontsize=12.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "11 - geometric cifar.ipynb", cells)
+
+
+def build_notebook_12() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 12: Bures–Wasserstein Ablation Studies
+
+## Research Objective
+In Notebooks 10 and 11, we introduced the **2D-Slice Bures–Wasserstein SPD** classification loss, which classifies inputs purely from their local pullback metric ellipses $g(x) = J_Q(x)^T J_Q(x) \in (\mathrm{Sym}^+_2)^K$ using the exact optimal-transport geodesic distance:
+$$D_{\mathrm{BW}}^2\bigl(g(x), G^*_c\bigr) = \sum_{k=1}^{K}\left[\operatorname{tr}(g_k) + \operatorname{tr}(G^*_{c,k}) - 2\sqrt{\operatorname{tr}(g_k G^*_{c,k}) + 2\sqrt{\det g_k \cdot \det G^*_{c,k}}}\right]$$
+
+This notebook serves as a dedicated ablation suite for the Bures–Wasserstein objective—**always benchmarked directly against the standard Cross-Entropy baseline (`d_L = 100`)**.
+
+---
+
+## Ablation 1 (CIFAR-100): Output Width $d_L \in \{16, 32, 64, 96, 128, 192\}$ vs. Cross-Entropy
+
+With $f_{\text{dim}} = 2$ output channels per $2\times 2$ SPD fiber, varying the network's output width $d_L$ sweeps the number of independent SPD fibers $K = d_L / 2$ and the total geometric degrees of freedom $\dim\bigl((\mathrm{Sym}^+_2)^K\bigr) = 3K = \tfrac{3}{2}d_L$:
+
+| Output Width $d_L$ | Fibers $K = d_L / 2$ | Geometric DoF ($3K$) | Prototype Packing Regime for $C = 100$ |
+|---:|---:|---:|---|
+| `16` | `8` | `24` | Crowded Riesz sphere ($3K \ll C-1 = 99$) |
+| `32` | `16` | `48` | Riesz sphere (Notebook 11 baseline — 3× narrower than CE) |
+| `64` | `32` | `96` | Just below the regular-simplex threshold ($3K = 96 < 99$) |
+| `96` | `48` | `144` | **Exact centered regular 99-simplex** ($3K \ge 99$) |
+| `128` | `64` | `192` | **Exact centered regular 99-simplex** ($3K \ge 99$) |
+| `192` | `96` | `288` | **Exact centered regular 99-simplex** ($3K \ge 99$) |
+
+### Principled Fiber-Count Scaling Law ($1/\sqrt{K}$ Temperature, $1/K$ Anchor)
+Because $D_{\mathrm{BW}}^2 = \sum_{k=1}^K d_{\mathrm{BW}}^2(g_k, G^*_{c,k})$ is a sum over $K$ fibers:
+1. Its **mean** grows linearly as $O(K)$, so normalizing the Fréchet anchor weight as $\alpha_K = \alpha_0 / K$ ($\alpha_0 = 0.64$) keeps the per-fiber anchor strength strictly invariant across all $d_L$.
+2. Its **cross-class standard deviation** grows as $O(\sqrt{K})$, so scaling the Voronoi softmax temperature as $T_K = T_0 / \sqrt{K}$ ($T_0 = 20.0$, matching Notebook 11's $T_{16} = 5.0$ at $d_L = 32$) keeps the initial logit variance constant—the exact SPD analogue of $1/\sqrt{d}$ attention scaling.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import math
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+
+from diffgeom.geometry import (
+    SimpleCifarCNN,
+    get_cifar100_dataset,
+    compute_canonical_2frame,
+    compute_2d_slice_jacobian,
+    build_bures_wasserstein_prototypes,
+    compute_bures_wasserstein_dist_sq,
+    bures_wasserstein_loss,
+)
+
+# Experiment 1 configuration (matches Notebook 11 30-epoch CIFAR-100 protocol)
+N_TRAIN = 10000
+N_TEST = 5000
+C_CLASSES = 100
+CNN_CHANNELS = (24, 48, 96)
+BATCH_SIZE = 256
+EPOCHS = 30
+USE_FD = True
+FD_STEP = 1e-3
+SEED = 7
+
+DL_VALUES = [16, 32, 64, 96, 128, 192]
+BW_SCALE = 0.40
+TEMP_BASE = 20.0    # T_K = TEMP_BASE / sqrt(K)  -> T_16 = 5.00 at d_L = 32
+ANCHOR_BASE = 0.64  # alpha_K = ANCHOR_BASE / K  -> alpha_16 = 0.04 at d_L = 32
+
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+
+t0 = time.perf_counter()
+X_train, y_train, X_test, y_test, meta = get_cifar100_dataset(
+    n_train=N_TRAIN, n_test=N_TEST, seed=42, dtype=torch.float32, return_meta=True
+)
+FINE_NAMES = meta["fine_names"]
+COARSE_NAMES = meta["coarse_names"]
+FINE_TO_COARSE = meta["fine_to_coarse"]
+t_load = time.perf_counter() - t0
+
+# Pixel-RMS canonical 2D PCA tangent slice (||q_i||_2 = sqrt(3072) => RMS 1 per pixel)
+D0_IMG = 3 * 32 * 32
+Q0_UNIT = compute_canonical_2frame(X_train)
+FRAME_2D = Q0_UNIT * math.sqrt(D0_IMG)
+
+# Precompute prototypes and inspect geometric packing + init distance scaling across d_L
+PROTOS_BY_DL = {}
+PROTO_STATS = {}
+OFF_DIST_SAMPLES = {}
+
+print(
+    f"CIFAR-100 loaded in {t_load:.2f}s | Train: {tuple(X_train.shape)}, Test: {tuple(X_test.shape)}, "
+    f"C={C_CLASSES}, Epochs={EPOCHS}, USE_FD={USE_FD}\n"
+)
+print(
+    f"{'d_L':>4} | {'K':>3} | {'DoF':>4} | {'Regime':<15} | {'min d2':>7} | {'mean d2':>7} | "
+    f"{'min/mean':>8} | {'init mean':>9} | {'init std':>8} | {'T_K':>5} | {'alpha_K':>7}"
+)
+print("-" * 107)
+
+for dL in DL_VALUES:
+    K = dL // 2
+    P = build_bures_wasserstein_prototypes(
+        C_CLASSES, scale=BW_SCALE, n_fibers=K, metric_mode="euclidean", seed=0, dtype=torch.float32
+    )
+    PROTOS_BY_DL[dL] = P
+    d2_mat = compute_bures_wasserstein_dist_sq(P, P)
+    off = d2_mat[~torch.eye(C_CLASSES, dtype=torch.bool)]
+    OFF_DIST_SAMPLES[dL] = (off / float(K)).numpy()
+
+    probe_m = SimpleCifarCNN(out_dim=dL, channels=CNN_CHANNELS, seed=SEED)
+    with torch.no_grad():
+        J_p = compute_2d_slice_jacobian(probe_m, X_train[:32], frame_2d=FRAME_2D, use_fd=True, h=FD_STEP).reshape(32, K, 2, 2)
+        g_p = torch.einsum("nkai,nkaj->nkij", J_p, J_p) + 1e-6 * torch.eye(2)[None, None]
+        d2_init = compute_bures_wasserstein_dist_sq(g_p, P)
+        init_mean = d2_init.mean().item()
+        init_std = d2_init.std(dim=-1).mean().item()
+
+    regime = "Exact 99-Simplex" if (3 * K >= C_CLASSES - 1) else "Riesz Sphere"
+    t_k = TEMP_BASE / math.sqrt(float(K))
+    a_k = ANCHOR_BASE / float(K)
+    PROTO_STATS[dL] = {
+        "K": K,
+        "dof": 3 * K,
+        "regime": regime,
+        "min_d2": off.min().item(),
+        "mean_d2": off.mean().item(),
+        "uniformity": (off.min() / off.mean()).item(),
+        "init_mean": init_mean,
+        "init_std": init_std,
+        "temp": t_k,
+        "anchor": a_k,
+    }
+    print(
+        f"{dL:4d} | {K:3d} | {3*K:4d} | {regime:<15} | {off.min().item():7.3f} | {off.mean().item():7.3f} | "
+        f"{(off.min()/off.mean()).item():8.3f} | {init_mean:9.3f} | {init_std:8.4f} | {t_k:5.2f} | {a_k:7.4f}"
+    )
+
+# Visualize prototype packing geometry & empirical K / sqrt(K) scaling laws
+DL_COLORS = {
+    16:  "#440154",
+    32:  "#3b528b",
+    64:  "#21918c",
+    96:  "#5ec962",
+    128: "#f89540",
+    192: "#d62728",
+}
+
+fig, axes = plt.subplots(1, 3, figsize=(18.0, 4.6))
+
+for dL in DL_VALUES:
+    axes[0].hist(
+        OFF_DIST_SAMPLES[dL], bins=30, density=True, histtype="step", lw=2.0,
+        color=DL_COLORS[dL], label=f"d_L={dL} (K={dL//2})",
+    )
+axes[0].set_xlabel(r"Per-Fiber Pairwise Distance $D_{\mathrm{BW}}^2(G^*_a, G^*_b) / K$")
+axes[0].set_ylabel("Density")
+axes[0].set_title("Prototype Pairwise Distance Concentration vs. $d_L$")
+axes[0].legend(fontsize=8.0, loc="upper left")
+axes[0].grid(alpha=0.3)
+
+unif_vals = [PROTO_STATS[d]["uniformity"] for d in DL_VALUES]
+axes[1].plot(DL_VALUES, unif_vals, marker="o", color="#21918c", lw=2.3, ms=7.0)
+axes[1].axvline(66.0, color="#d62728", ls="--", lw=1.5, label="Regular-Simplex Threshold ($3K = C-1 = 99$, $d_L = 66$)")
+for dL, uv in zip(DL_VALUES, unif_vals):
+    axes[1].annotate(f"{uv:.2f}", (dL, uv), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8.2, fontweight="bold")
+axes[1].set_ylim(0.20, 0.96)
+axes[1].set_xlabel("Output Width $d_L$")
+axes[1].set_ylabel(r"Packing Uniformity ($\min D_{\mathrm{BW}}^2 / \mathrm{mean}\, D_{\mathrm{BW}}^2$)")
+axes[1].set_title("Prototype Packing Uniformity Across $d_L$")
+axes[1].legend(fontsize=7.6, loc="lower right")
+axes[1].grid(alpha=0.3)
+
+k_arr = np.array([d // 2 for d in DL_VALUES], dtype=np.float64)
+mean_arr = np.array([PROTO_STATS[d]["init_mean"] for d in DL_VALUES])
+std_arr = np.array([PROTO_STATS[d]["init_std"] for d in DL_VALUES])
+axes[2].plot(k_arr, mean_arr / mean_arr[1], marker="o", color="#9467bd", lw=2.2, label="Init $D_{\\mathrm{BW}}^2$ Mean (norm. to $K=16$)")
+axes[2].plot(k_arr, k_arr / 16.0, ls="--", color="#9467bd", lw=1.3, alpha=0.7, label=r"Linear Theory ($K / 16$)")
+axes[2].plot(k_arr, std_arr / std_arr[1], marker="s", color="#ff7f0e", lw=2.2, label="Init $D_{\\mathrm{BW}}^2$ Cross-Class Std (norm. to $K=16$)")
+axes[2].plot(k_arr, np.sqrt(k_arr / 16.0), ls="--", color="#ff7f0e", lw=1.3, alpha=0.7, label=r"Sqrt Theory ($\sqrt{K / 16}$)")
+axes[2].set_xlabel("Number of Fibers $K = d_L / 2$")
+axes[2].set_ylabel("Relative Scale (Normalized to $K = 16$)")
+axes[2].set_title(r"Why $\alpha_K \propto 1/K$ and $T_K \propto 1/\sqrt{K}$")
+axes[2].legend(fontsize=7.5, loc="upper left")
+axes[2].grid(alpha=0.3)
+
+plt.suptitle("Bures–Wasserstein Prototype Packing Geometry & Fiber-Count Scaling Laws (CIFAR-100, $C = 100$)", y=1.03, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Classification Accuracy Scaling: $d_L \in \{16, 32, 64, 96, 128, 192\}$ vs. Cross-Entropy Baseline
+
+### What This Experiment Does
+We train **7** identical-backbone `SimpleCifarCNN(channels=(24, 48, 96))` models from the exact same initialization (`seed = 7`) for `30` epochs (`AdamW`, `lr = 3e-3`, `weight_decay = 1e-4`, cosine learning-rate decay, random horizontal flip):
+- **Reference Baseline**: `Cross-Entropy (d_L = 100)` (`1N` standard logit classification).
+- **Bures–Wasserstein Sweep**: `d_L = 16, 32, 64, 96, 128, 192` ($K = 8, 16, 32, 48, 64, 96$ fibers on $(\mathrm{Sym}^+_2)^K$, `3N` FD).
+
+We track **Test Top-1 (100-way)**, **Test Top-5 (100-way)**, **20-Superclass accuracy**, and the **Train–Test generalization gap** across all 7 models.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# (key, label, short_name, d_L, K_fib, color)
+ABLATION_SPECS = [
+    ("ce", "Cross-Entropy Baseline (d_L=100)", "CE (100)", 100, 0, "#1f77b4"),
+] + [
+    (f"bw_{dL}", f"Bures-Wasserstein (d_L={dL}, K={dL//2})", f"BW ({dL})", dL, dL // 2, DL_COLORS[dL])
+    for dL in DL_VALUES
+]
+
+def compute_ablation_loss(key: str, mdl: nn.Module, xb: torch.Tensor, yb: torch.Tensor, use_fd_flag: bool = USE_FD) -> torch.Tensor:
+    if key == "ce":
+        return nn.CrossEntropyLoss()(mdl(xb), yb)
+    dL = int(key.split("_")[1])
+    st = PROTO_STATS[dL]
+    return bures_wasserstein_loss(
+        mdl, xb, yb, PROTOS_BY_DL[dL], frame_2d=FRAME_2D, metric_mode="euclidean",
+        use_fd=use_fd_flag, h=FD_STEP, temperature=st["temp"], anchor_weight=st["anchor"],
+    )[0]
+
+def predict_ablation_scores(key: str, mdl: nn.Module, xb: torch.Tensor, use_fd_flag: bool = USE_FD) -> torch.Tensor:
+    with torch.no_grad():
+        if key == "ce":
+            return mdl(xb)
+        dL = int(key.split("_")[1])
+        K = dL // 2
+        J_Q = compute_2d_slice_jacobian(mdl, xb, frame_2d=FRAME_2D, use_fd=use_fd_flag, h=FD_STEP)
+        J_f = J_Q.reshape(xb.shape[0], K, 2, 2)
+        eye2 = torch.eye(2, dtype=xb.dtype)[None, None, :, :]
+        g_fib = torch.einsum("nkai,nkaj->nkij", J_f, J_f) + 1e-6 * eye2
+        return -compute_bures_wasserstein_dist_sq(g_fib, PROTOS_BY_DL[dL])
+
+def eval_ablation_metrics(key: str, mdl: nn.Module, X_in: torch.Tensor, y_in: torch.Tensor, eval_bs: int = 256):
+    scores_list = []
+    with torch.no_grad():
+        for i in range(0, X_in.shape[0], eval_bs):
+            scores_list.append(predict_ablation_scores(key, mdl, X_in[i : i + eval_bs], use_fd_flag=USE_FD))
+    scores = torch.cat(scores_list, dim=0)
+    top1_preds = scores.argmax(dim=-1)
+    top1 = (top1_preds == y_in).float().mean().item() * 100.0
+    top5_idx = torch.topk(scores, k=5, dim=-1).indices
+    top5 = (top5_idx == y_in[:, None]).any(dim=-1).float().mean().item() * 100.0
+    coarse = (FINE_TO_COARSE[top1_preds] == FINE_TO_COARSE[y_in]).float().mean().item() * 100.0
+    return top1, top5, coarse, scores
+
+trained_models = {}
+histories = {}
+summary = {}
+test_scores = {}
+
+eval_check_epochs = sorted(set(list(range(0, EPOCHS, max(2, EPOCHS // 10))) + [EPOCHS - 1]))
+
+for key, label, sname, out_d, k_fib, col in ABLATION_SPECS:
+    mdl = SimpleCifarCNN(out_dim=out_d, channels=CNN_CHANNELS, seed=SEED)
+    opt = torch.optim.AdamW(mdl.parameters(), lr=3e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
+    g_perm = torch.Generator().manual_seed(SEED)
+
+    loss_hist, top1_hist, top5_hist, ep_hist = [], [], [], []
+    t_s = time.perf_counter()
+    for ep in range(EPOCHS):
+        perm = torch.randperm(X_train.shape[0], generator=g_perm)
+        ep_loss = 0.0
+        n_b = 0
+        for i in range(0, X_train.shape[0], BATCH_SIZE):
+            idx = perm[i : i + BATCH_SIZE]
+            xb, yb = X_train[idx], y_train[idx]
+            fm = torch.rand(xb.shape[0], generator=g_perm) < 0.5
+            if fm.any():
+                xb = xb.clone()
+                xb[fm] = torch.flip(xb[fm], dims=[-1])
+            opt.zero_grad(set_to_none=True)
+            loss = compute_ablation_loss(key, mdl, xb, yb, use_fd_flag=USE_FD)
+            loss.backward()
+            opt.step()
+            ep_loss += loss.item()
+            n_b += 1
+        sched.step()
+        loss_hist.append(ep_loss / max(n_b, 1))
+        if ep in eval_check_epochs:
+            t1, t5, _, _ = eval_ablation_metrics(key, mdl, X_test[:2000], y_test[:2000])
+            top1_hist.append(t1)
+            top5_hist.append(t5)
+            ep_hist.append(ep + 1)
+
+    t_tot = time.perf_counter() - t_s
+    te_t1, te_t5, te_c, te_sc = eval_ablation_metrics(key, mdl, X_test, y_test)
+    tr_t1, _, _, _ = eval_ablation_metrics(key, mdl, X_train[:2000], y_train[:2000])
+
+    trained_models[key] = mdl
+    histories[key] = {"loss": loss_hist, "top1": top1_hist, "top5": top5_hist, "ep": ep_hist}
+    test_scores[key] = te_sc
+    summary[key] = {
+        "label": label,
+        "short": sname,
+        "d_L": out_d,
+        "K": k_fib,
+        "dof": 3 * k_fib if k_fib > 0 else out_d,
+        "params": sum(p.numel() for p in mdl.parameters()),
+        "train_top1": tr_t1,
+        "test_top1": te_t1,
+        "test_top5": te_t5,
+        "test_coarse": te_c,
+        "gen_gap": tr_t1 - te_t1,
+        "train_time_s": t_tot,
+        "color": col,
+    }
+
+ce_t1 = summary["ce"]["test_top1"]
+ce_t5 = summary["ce"]["test_top5"]
+ce_c = summary["ce"]["test_coarse"]
+
+print(
+    f"{'Configuration':<35} | {'d_L':>3} | {'K':>2} | {'DoF':>3} | {'Params':>7} | "
+    f"{'Tr Top1':>7} | {'Te Top1':>7} | {'vs CE':>7} | {'Te Top5':>7} | {'20-Sup':>7} | {'Gap':>6} | {'Time':>7}"
+)
+print("-" * 129)
+for key, _, _, _, _, _ in ABLATION_SPECS:
+    r = summary[key]
+    k_str = "--" if r["K"] == 0 else f"{r['K']:2d}"
+    d_str = " ref" if key == "ce" else f"{r['test_top1'] - ce_t1:+6.2f}"
+    print(
+        f"{r['label']:<35} | {r['d_L']:3d} | {k_str:>2} | {r['dof']:3d} | {r['params']:7d} | "
+        f"{r['train_top1']:6.2f}% | {r['test_top1']:6.2f}% | {d_str:>7} | "
+        f"{r['test_top5']:6.2f}% | {r['test_coarse']:6.2f}% | {r['gen_gap']:5.2f}% | {r['train_time_s']:5.1f}s"
+    )
+
+fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.4), gridspec_kw={"width_ratios": [1.05, 1.10, 1.15]})
+
+# Panel 0: Test Top-1 Learning Curves
+for key, _, sname, _, _, col in ABLATION_SPECS:
+    ls = "--" if key == "ce" else "-"
+    lw = 2.4 if key == "ce" else 2.0
+    mk = "^" if key == "ce" else "o"
+    axes[0].plot(
+        histories[key]["ep"], histories[key]["top1"], marker=mk, color=col, ls=ls, lw=lw, ms=4.2,
+        label=f"{sname} ({summary[key]['test_top1']:.1f}%)",
+    )
+max_t1 = max(summary[k[0]]["test_top1"] for k in ABLATION_SPECS)
+axes[0].set_ylim(0.0, max_t1 + 8.5)
+axes[0].set_xlabel("Epoch")
+axes[0].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[0].set_title(f"Top-1 Learning Curves ({EPOCHS} Epochs)")
+axes[0].legend(fontsize=7.8, loc="upper left", ncol=2, framealpha=0.92)
+axes[0].grid(alpha=0.3)
+
+# Panel 1: Accuracy Scaling vs d_L with horizontal CE baselines & Simplex Threshold
+bw_t1 = [summary[f"bw_{d}"]["test_top1"] for d in DL_VALUES]
+bw_t5 = [summary[f"bw_{d}"]["test_top5"] for d in DL_VALUES]
+bw_sc = [summary[f"bw_{d}"]["test_coarse"] for d in DL_VALUES]
+
+axes[1].plot(DL_VALUES, bw_t1, marker="o", color="#1f77b4", lw=2.3, ms=6.5, label="BW Top-1 (100-way)")
+axes[1].plot(DL_VALUES, bw_sc, marker="s", color="#ff7f0e", lw=2.3, ms=6.0, label="BW Superclass (20-way)")
+axes[1].plot(DL_VALUES, bw_t5, marker="D", color="#2ca02c", lw=2.3, ms=6.0, label="BW Top-5 (100-way)")
+axes[1].axhline(ce_t1, color="#1f77b4", ls="--", lw=1.4, alpha=0.85, label=f"CE Top-1 ({ce_t1:.1f}%)")
+axes[1].axhline(ce_c, color="#ff7f0e", ls="--", lw=1.4, alpha=0.85, label=f"CE 20-Sup ({ce_c:.1f}%)")
+axes[1].axhline(ce_t5, color="#2ca02c", ls="--", lw=1.4, alpha=0.85, label=f"CE Top-5 ({ce_t5:.1f}%)")
+axes[1].axvline(66.0, color="#d62728", ls=":", lw=1.6, label="99-Simplex Threshold ($d_L=66$)")
+axes[1].set_xticks(DL_VALUES)
+axes[1].set_xlabel("Bures–Wasserstein Output Width $d_L$ ($K = d_L / 2$ Fibers)")
+axes[1].set_ylabel("Held-Out CIFAR-100 Accuracy (%)")
+axes[1].set_title("Accuracy Scaling vs. $d_L$ (Dashed = Cross-Entropy)")
+axes[1].legend(fontsize=7.2, ncol=2, loc="lower right", framealpha=0.92)
+axes[1].grid(alpha=0.3)
+
+# Panel 2: Train vs Test Top-1 (Generalization Gap) across CE and all 6 BW widths
+x_idx = np.arange(len(ABLATION_SPECS))
+bw_w = 0.36
+tr_vals = [summary[k[0]]["train_top1"] for k in ABLATION_SPECS]
+te_vals = [summary[k[0]]["test_top1"] for k in ABLATION_SPECS]
+axes[2].bar(x_idx - bw_w / 2, tr_vals, width=bw_w, color="#aec7e8", edgecolor="k", lw=0.6, label="Train Top-1 (%)")
+axes[2].bar(x_idx + bw_w / 2, te_vals, width=bw_w, color="#1f77b4", edgecolor="k", lw=0.6, label="Test Top-1 (%)")
+axes[2].axvline(0.5, color="gray", ls="--", lw=1.1, alpha=0.7)
+for xi, trv, tev in zip(x_idx, tr_vals, te_vals):
+    axes[2].text(xi + bw_w / 2, tev + 0.8, f"{tev:.1f}%", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+axes[2].set_ylim(0.0, max(tr_vals) * 1.18)
+axes[2].set_xticks(x_idx)
+axes[2].set_xticklabels([k[2] for k in ABLATION_SPECS], rotation=24, ha="right", fontsize=8.4)
+axes[2].set_ylabel("CIFAR-100 Top-1 Accuracy (%)")
+axes[2].set_title("Train vs. Test Top-1 & Generalization Gap")
+axes[2].legend(fontsize=8.0, loc="upper left")
+axes[2].grid(axis="y", alpha=0.3)
+
+plt.suptitle("Ablation 1: Bures–Wasserstein Output Width $d_L$ on CIFAR-100 vs. Cross-Entropy Baseline", y=1.03, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Compute Time & Memory Scaling vs. $d_L$ (`USE_FD=True` vs. `USE_FD=False`, vs. Cross-Entropy)
+
+### What This Experiment Does
+We benchmark **training (`forward + backward`)** and **inference (`torch.no_grad()`)** latency, throughput, and memory allocation across `Cross-Entropy (d_L = 100)` and all six Bures–Wasserstein widths $d_L \in \{16, 32, 64, 96, 128, 192\}$:
+- **`USE_FD=True` (`3N` 1st-Order Finite Differences)** at `batch_size = 128`.
+- **`USE_FD=False` (Exact 2nd-Order 2D-Slice `vmap(jacfwd)`)** at `batch_size = 32`, normalized to `128` images.
+
+Because the convolutional backbone dominates both FLOPs and activation memory, increasing $d_L$ from `16` to `192` (`12×` more SPD fibers!) adds only a tiny linear head and fiber distance sum—keeping `3N` FD compute time and memory nearly flat!
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+from torch.profiler import profile, ProfilerActivity
+
+PROF_BS_FD = 128
+PROF_BS_AD = 32
+X_prof_fd, y_prof_fd = X_train[:PROF_BS_FD], y_train[:PROF_BS_FD]
+X_prof_ad, y_prof_ad = X_train[:PROF_BS_AD], y_train[:PROF_BS_AD]
+
+def profile_step_train(key: str, mdl: nn.Module, xb: torch.Tensor, yb: torch.Tensor, use_fd_flag: bool, n_rep: int):
+    mdl.zero_grad(set_to_none=True)
+    compute_ablation_loss(key, mdl, xb, yb, use_fd_flag=use_fd_flag).backward()
+
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+        mdl.zero_grad(set_to_none=True)
+        compute_ablation_loss(key, mdl, xb, yb, use_fd_flag=use_fd_flag).backward()
+    mem_mb = sum(e.cpu_memory_usage for e in prof.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+
+    t0 = time.perf_counter()
+    for _ in range(n_rep):
+        mdl.zero_grad(set_to_none=True)
+        compute_ablation_loss(key, mdl, xb, yb, use_fd_flag=use_fd_flag).backward()
+    ms = (time.perf_counter() - t0) * 1000.0 / n_rep
+    scale = float(PROF_BS_FD) / float(xb.shape[0])
+    return ms * scale, mem_mb * scale, (xb.shape[0] / (ms / 1000.0))
+
+def profile_step_infer(key: str, mdl: nn.Module, xb: torch.Tensor, use_fd_flag: bool, n_rep: int):
+    with torch.no_grad():
+        _ = predict_ablation_scores(key, mdl, xb, use_fd_flag=use_fd_flag)
+        with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+            _ = predict_ablation_scores(key, mdl, xb, use_fd_flag=use_fd_flag)
+        mem_mb = sum(e.cpu_memory_usage for e in prof.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+
+        t0 = time.perf_counter()
+        for _ in range(n_rep):
+            _ = predict_ablation_scores(key, mdl, xb, use_fd_flag=use_fd_flag)
+        ms = (time.perf_counter() - t0) * 1000.0 / n_rep
+    scale = float(PROF_BS_FD) / float(xb.shape[0])
+    return ms * scale, mem_mb * scale, (xb.shape[0] / (ms / 1000.0))
+
+bench_tr = {"fd": {}, "ad": {}}
+bench_in = {"fd": {}, "ad": {}}
+
+for key, _, _, _, _, _ in ABLATION_SPECS:
+    mdl = trained_models[key]
+    bench_tr["fd"][key] = profile_step_train(key, mdl, X_prof_fd, y_prof_fd, True, n_rep=4)
+    bench_in["fd"][key] = profile_step_infer(key, mdl, X_prof_fd, True, n_rep=6)
+    if key != "ce":
+        bench_tr["ad"][key] = profile_step_train(key, mdl, X_prof_ad, y_prof_ad, False, n_rep=2)
+        bench_in["ad"][key] = profile_step_infer(key, mdl, X_prof_ad, False, n_rep=2)
+
+ce_tr_ms, ce_tr_mb, _ = bench_tr["fd"]["ce"]
+ce_in_ms, ce_in_mb, _ = bench_in["fd"]["ce"]
+
+print(f"=== TRAINING Benchmark vs. d_L (normalized to {PROF_BS_FD} images/batch) ===")
+print(f"{'Model':<12} | {'d_L':>3} | {'Params':>7} | {'FD ms':>7} | {'FD img/s':>8} | {'FD MB':>7} | {'vs CE':>6} | {'AD ms':>8} | {'AD MB':>8} | {'AD/FD':>6}")
+print("-" * 101)
+for key, _, sname, dL, _, _ in ABLATION_SPECS:
+    f_ms, f_mb, f_ips = bench_tr["fd"][key]
+    p_cnt = summary[key]["params"]
+    if key == "ce":
+        print(f"{sname:<12} | {dL:3d} | {p_cnt:7d} | {f_ms:7.1f} | {f_ips:8.0f} | {f_mb:7.1f} | {'1.00x':>6} | {'--':>8} | {'--':>8} | {'--':>6}")
+    else:
+        a_ms, a_mb, _ = bench_tr["ad"][key]
+        print(f"{sname:<12} | {dL:3d} | {p_cnt:7d} | {f_ms:7.1f} | {f_ips:8.0f} | {f_mb:7.1f} | {f_ms/ce_tr_ms:5.2f}x | {a_ms:8.1f} | {a_mb:8.1f} | {a_ms/f_ms:5.2f}x")
+
+print(f"\n=== INFERENCE Benchmark vs. d_L (normalized to {PROF_BS_FD} images/batch) ===")
+print(f"{'Model':<12} | {'d_L':>3} | {'Params':>7} | {'FD ms':>7} | {'FD img/s':>8} | {'FD MB':>7} | {'vs CE':>6} | {'AD ms':>8} | {'AD MB':>8} | {'AD/FD':>6}")
+print("-" * 101)
+for key, _, sname, dL, _, _ in ABLATION_SPECS:
+    f_ms, f_mb, f_ips = bench_in["fd"][key]
+    p_cnt = summary[key]["params"]
+    if key == "ce":
+        print(f"{sname:<12} | {dL:3d} | {p_cnt:7d} | {f_ms:7.1f} | {f_ips:8.0f} | {f_mb:7.1f} | {'1.00x':>6} | {'--':>8} | {'--':>8} | {'--':>6}")
+    else:
+        a_ms, a_mb, _ = bench_in["ad"][key]
+        print(f"{sname:<12} | {dL:3d} | {p_cnt:7d} | {f_ms:7.1f} | {f_ips:8.0f} | {f_mb:7.1f} | {f_ms/ce_in_ms:5.2f}x | {a_ms:8.1f} | {a_mb:8.1f} | {a_ms/f_ms:5.2f}x")
+
+fig, axes = plt.subplots(2, 2, figsize=(16.5, 8.6))
+all_keys = [s[0] for s in ABLATION_SPECS]
+x_pos = np.arange(len(all_keys))
+w = 0.36
+fd_cols = ["#1f77b4" if k == "ce" else "#2ca02c" for k in all_keys]
+legend_handles = [
+    Patch(facecolor="#1f77b4", edgecolor="k", label="Cross-Entropy Baseline (1N)"),
+    Patch(facecolor="#2ca02c", edgecolor="k", label="BW 1st-Order 3N FD"),
+    Patch(facecolor="#d62728", edgecolor="k", label="BW Exact 2nd-Order 2D-Slice AD"),
+]
+
+for row_i, (b_dict, phase_lbl, ce_ms_ref, ce_mb_ref) in enumerate([
+    (bench_tr, "Training (Forward + Backward)", ce_tr_ms, ce_tr_mb),
+    (bench_in, "Inference (No-Grad Prediction)", ce_in_ms, ce_in_mb),
+]):
+    fd_ms_a = [b_dict["fd"][k][0] for k in all_keys]
+    ad_ms_a = [np.nan if k == "ce" else b_dict["ad"][k][0] for k in all_keys]
+    fd_mb_a = [b_dict["fd"][k][1] for k in all_keys]
+    ad_mb_a = [np.nan if k == "ce" else b_dict["ad"][k][1] for k in all_keys]
+
+    ax_t = axes[row_i, 0]
+    ax_t.bar(x_pos - w / 2, fd_ms_a, width=w, color=fd_cols, edgecolor="k", lw=0.6, alpha=0.88)
+    ax_t.bar(x_pos[1:] + w / 2, ad_ms_a[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
+    ax_t.axhline(ce_ms_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_t.set_yscale("log")
+    ax_t.set_xticks(x_pos)
+    ax_t.set_xticklabels([s[2] for s in ABLATION_SPECS], rotation=18, ha="right", fontsize=8.8)
+    ax_t.set_ylabel(f"Latency (ms / {PROF_BS_FD} imgs, log)")
+    ax_t.set_title(f"{phase_lbl} — Compute Time vs. $d_L$")
+    ax_t.legend(handles=legend_handles, fontsize=7.6, loc="upper left", framealpha=0.92)
+    ax_t.grid(axis="y", alpha=0.3, which="both")
+
+    ax_m = axes[row_i, 1]
+    ax_m.bar(x_pos - w / 2, fd_mb_a, width=w, color=fd_cols, edgecolor="k", lw=0.6, alpha=0.88)
+    ax_m.bar(x_pos[1:] + w / 2, ad_mb_a[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
+    ax_m.axhline(ce_mb_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_m.set_yscale("log")
+    ax_m.set_xticks(x_pos)
+    ax_m.set_xticklabels([s[2] for s in ABLATION_SPECS], rotation=18, ha="right", fontsize=8.8)
+    ax_m.set_ylabel(f"Memory (MB / {PROF_BS_FD} imgs, log)")
+    ax_m.set_title(f"{phase_lbl} — Memory Allocation vs. $d_L$")
+    ax_m.legend(handles=legend_handles, fontsize=7.6, loc="upper left", framealpha=0.92)
+    ax_m.grid(axis="y", alpha=0.3, which="both")
+
+plt.suptitle(f"Bures–Wasserstein Compute & Memory Scaling Across $d_L$ vs. Cross-Entropy ({PROF_BS_FD} Images/Batch)", y=1.01, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Accuracy–Compute–Memory Pareto Trajectories & 20-Superclass Breakdown vs. Cross-Entropy
+
+### What This Experiment Does
+1. **Pareto Scaling Trajectories (Top Figure)**: Connects the Bures–Wasserstein widths $d_L = 16 \to 32 \to 64 \to 96 \to 128 \to 192$ in Accuracy vs. Latency / Throughput space (bubble size proportional to batch memory) alongside the **Cross-Entropy Baseline (`d_L = 100`)**.
+2. **20-Superclass Accuracy Heatmap (Bottom Figure)**: Compares `Cross-Entropy (100)` side-by-side against all six Bures–Wasserstein widths across all 20 CIFAR-100 semantic superclasses, revealing which visual superclasses benefit most from extra SPD fibers.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# Figure 3A: Training & Inference Pareto Trajectories (d_L = 16 -> 192) vs. Cross-Entropy
+fig, axes = plt.subplots(1, 2, figsize=(17.5, 5.8))
+
+bw_keys = [f"bw_{d}" for d in DL_VALUES]
+bw_tr_ms = [bench_tr["fd"][k][0] for k in bw_keys]
+bw_in_ips = [bench_in["fd"][k][2] for k in bw_keys]
+bw_accs = [summary[k]["test_top1"] for k in bw_keys]
+
+# Connect the d_L = 16 -> 192 trajectory
+axes[0].plot(bw_tr_ms, bw_accs, color="#666666", ls="--", lw=1.3, alpha=0.65, zorder=1)
+axes[1].plot(bw_in_ips, bw_accs, color="#666666", ls="--", lw=1.3, alpha=0.65, zorder=1)
+
+tr_offsets = {
+    "ce":     (14,   2),
+    "bw_16":  (-74, -6),
+    "bw_32":  (16,  -8),
+    "bw_64":  (-76,  6),
+    "bw_96":  (16,  -6),
+    "bw_128": (-80, 10),
+    "bw_192": (16,  10),
+}
+in_offsets = {
+    "ce":     (-100,  4),
+    "bw_16":  (-74,  -6),
+    "bw_32":  (16,   -8),
+    "bw_64":  (-78,   6),
+    "bw_96":  (16,   -6),
+    "bw_128": (-84,  10),
+    "bw_192": (16,   10),
+}
+arrow_kw = dict(arrowstyle="-", color="#666666", lw=0.75, alpha=0.8)
+
+for key, _, sname, dL, _, col in ABLATION_SPECS:
+    r = summary[key]
+    tr_ms, tr_mb, _ = bench_tr["fd"][key]
+    _, in_mb, in_ips = bench_in["fd"][key]
+    mk = "*" if key == "ce" else "o"
+    sz_tr = 280.0 if key == "ce" else max(tr_mb * 0.14, 70.0)
+    sz_in = 280.0 if key == "ce" else max(in_mb * 0.30, 70.0)
+
+    axes[0].scatter(
+        tr_ms, r["test_top1"], s=sz_tr, marker=mk, color=col, edgecolors="k", lw=1.1, alpha=0.92, zorder=3,
+        label=f"{sname} ({tr_mb:.0f} MB)",
+    )
+    axes[0].annotate(
+        f"{sname}: {r['test_top1']:.1f}%", (tr_ms, r["test_top1"]),
+        textcoords="offset points", xytext=tr_offsets[key], fontsize=8.0, fontweight="bold", arrowprops=arrow_kw,
+    )
+
+    axes[1].scatter(
+        in_ips, r["test_top1"], s=sz_in, marker=mk, color=col, edgecolors="k", lw=1.1, alpha=0.92, zorder=3,
+        label=f"{sname} ({in_mb:.0f} MB)",
+    )
+    axes[1].annotate(
+        f"{sname}: {r['test_top1']:.1f}%", (in_ips, r["test_top1"]),
+        textcoords="offset points", xytext=in_offsets[key], fontsize=8.0, fontweight="bold", arrowprops=arrow_kw,
+    )
+
+min_tr = min(bench_tr["fd"][k[0]][0] for k in ABLATION_SPECS)
+max_tr = max(bench_tr["fd"][k[0]][0] for k in ABLATION_SPECS)
+min_ips = min(bench_in["fd"][k[0]][2] for k in ABLATION_SPECS)
+max_ips = max(bench_in["fd"][k[0]][2] for k in ABLATION_SPECS)
+max_a = max(summary[k[0]]["test_top1"] for k in ABLATION_SPECS)
+
+axes[0].set_xscale("log")
+axes[0].set_xlim(min_tr * 0.72, max_tr * 1.55)
+axes[0].set_ylim(0.0, max_a + 5.0)
+axes[0].set_xlabel(f"Training Latency (ms / {PROF_BS_FD} imgs, FD, log scale)")
+axes[0].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[0].set_title("Training Pareto Trajectory ($d_L = 16 \\to 192$ vs. CE)")
+axes[0].grid(alpha=0.3, which="both")
+axes[0].legend(fontsize=7.4, loc="lower left", markerscale=0.60, framealpha=0.92)
+
+axes[1].set_xscale("log")
+axes[1].set_xlim(min_ips * 0.65, max_ips * 1.35)
+axes[1].set_ylim(0.0, max_a + 5.0)
+axes[1].set_xlabel("Inference Throughput (images / sec, FD, log scale)")
+axes[1].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[1].set_title("Inference Pareto Trajectory ($d_L = 16 \\to 192$ vs. CE)")
+axes[1].grid(alpha=0.3, which="both")
+axes[1].legend(fontsize=7.4, loc="lower right", markerscale=0.60, framealpha=0.92)
+
+plt.suptitle("Bures–Wasserstein $d_L$ Scaling Trajectory vs. Cross-Entropy Baseline on CIFAR-100", y=1.02, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+
+# Figure 3B: 20-Superclass Accuracy Heatmap across CE + all 6 BW widths
+hm_keys = [s[0] for s in ABLATION_SPECS]
+super_accs = np.zeros((20, len(hm_keys)), dtype=np.float64)
+y_te_coarse = FINE_TO_COARSE[y_test]
+for col_i, key in enumerate(hm_keys):
+    preds_f = test_scores[key].argmax(dim=-1)
+    preds_c = FINE_TO_COARSE[preds_f]
+    for sc in range(20):
+        mask = y_te_coarse == sc
+        super_accs[sc, col_i] = (preds_c[mask] == sc).float().mean().item() * 100.0
+
+fig, ax = plt.subplots(1, 1, figsize=(12.5, 6.6))
+vmax_hm = max(super_accs.max(), 45.0)
+im = ax.imshow(super_accs, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_hm)
+ax.set_xticks(range(len(hm_keys)))
+ax.set_xticklabels([summary[k]["short"] for k in hm_keys], rotation=16, ha="right", fontsize=9.2)
+ax.set_yticks(range(20))
+ax.set_yticklabels(COARSE_NAMES, fontsize=8.5)
+ax.axvline(0.5, color="white", lw=2.2)
+ax.set_title("CIFAR-100 20-Superclass Accuracy Breakdown (%): Cross-Entropy Baseline vs. Bures–Wasserstein $d_L$ Sweep", fontsize=11.5)
+for r_i in range(20):
+    for c_i in range(len(hm_keys)):
+        v = super_accs[r_i, c_i]
+        ax.text(c_i, r_i, f"{v:.1f}", ha="center", va="center", fontsize=7.6, color="white" if v > 0.58 * vmax_hm else "black")
+plt.colorbar(im, ax=ax, fraction=0.032, pad=0.02, label="Superclass Accuracy (%)")
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 4. Geometric Margin Calibration, Per-Fiber Alignment & Qualitative Progression
+
+### What This Experiment Does
+1. **Decision Margin & Alignment Grid (Top $2 \times 4$ Figure)**:
+   - Plots Top-1 minus Top-2 confidence margin distributions (Correct vs. Incorrect) for `Cross-Entropy (100)` and every Bures–Wasserstein width $d_L \in \{16, 32, 64, 96, 128, 192\}$ (normalized per fiber by $1/K$ for BW so margins sit on a directly comparable per-fiber scale!).
+   - Panel 8 tracks the mean **per-fiber Bures–Wasserstein alignment error** $D_{\mathrm{BW}}^2(g(x), G^*_y) / K$ on the held-out test set vs. $d_L$ (for correctly classified vs. misclassified images).
+2. **Qualitative Progression Gallery (Bottom Row)**: Displays 8 held-out CIFAR-100 test images showing `GT`, `CE`, and all six `BW(d_L)` predictions side by side—illustrating how wider multi-fiber SPD heads progressively sharpen fine-grained visual discrimination.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(2, 4, figsize=(18.5, 7.2))
+flat_axes = axes.reshape(-1)
+
+mean_pf_ok, mean_pf_err = [], []
+for idx_a, (key, _, sname, dL, k_fib, col) in enumerate(ABLATION_SPECS):
+    ax = flat_axes[idx_a]
+    sc = test_scores[key]
+    top2 = torch.topk(sc, k=2, dim=-1).values
+    gap = (top2[:, 0] - top2[:, 1]).numpy()
+    if k_fib > 0:
+        gap = gap / float(k_fib)
+    correct = (sc.argmax(dim=-1) == y_test).numpy()
+    ax.hist(gap[correct], bins=24, density=True, alpha=0.65, color="#2ca02c", label=f"Correct ({correct.mean()*100:.1f}%)")
+    ax.hist(gap[~correct], bins=24, density=True, alpha=0.55, color="#d62728", label="Incorrect")
+    ax.set_xlabel("Logit Gap" if key == "ce" else "Per-Fiber BW Gap ($\\Delta D_{\\mathrm{BW}}^2 / K$)")
+    ax.set_title(f"{sname} Margin", fontsize=9.8)
+    ax.legend(fontsize=7.6)
+    ax.grid(alpha=0.3)
+
+    if k_fib > 0:
+        # True-class per-fiber squared BW distance: (-score[y]) / K
+        true_d2_pf = (-sc.gather(1, y_test.unsqueeze(1)).squeeze(1).numpy()) / float(k_fib)
+        mean_pf_ok.append(true_d2_pf[correct].mean())
+        mean_pf_err.append(true_d2_pf[~correct].mean())
+
+axes[0, 0].set_ylabel("Density")
+axes[1, 0].set_ylabel("Density")
+
+# Panel 8: Per-fiber true-class BW alignment error vs d_L
+ax_pf = flat_axes[7]
+ax_pf.plot(DL_VALUES, mean_pf_ok, marker="o", color="#2ca02c", lw=2.2, label="Correctly Classified")
+ax_pf.plot(DL_VALUES, mean_pf_err, marker="s", color="#d62728", lw=2.2, label="Misclassified")
+ax_pf.axvline(66.0, color="#666666", ls=":", lw=1.3, label="99-Simplex ($d_L=66$)")
+ax_pf.set_xticks(DL_VALUES)
+ax_pf.set_xlabel("Output Width $d_L$")
+ax_pf.set_ylabel(r"Mean $D_{\mathrm{BW}}^2(g(x), G^*_y) / K$")
+ax_pf.set_title("Per-Fiber Test Prototype Alignment", fontsize=9.6)
+ax_pf.legend(fontsize=7.4)
+ax_pf.grid(alpha=0.3)
+
+plt.suptitle("Decision Margin Calibration & Per-Fiber Bures–Wasserstein Alignment Across $d_L$ (vs. CE)", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+# Qualitative progression gallery across CE and d_L = 16 -> 192
+mean_rgb = np.array([0.5071, 0.4867, 0.4408], dtype=np.float32)[:, None, None]
+std_rgb = np.array([0.2675, 0.2565, 0.2761], dtype=np.float32)[:, None, None]
+
+pred_map = {k: test_scores[k].argmax(dim=-1) for k, *_ in ABLATION_SPECS}
+# Show 4 cases where wide BW (192) succeeds where narrow BW (16) fails, plus 4 cases where BW(192) beats CE
+scale_wins = torch.nonzero(
+    (pred_map["bw_192"] == y_test) & (pred_map["bw_16"] != y_test) & (pred_map["ce"] == y_test),
+    as_tuple=False,
+).reshape(-1)
+bw_over_ce = torch.nonzero(
+    (pred_map["bw_192"] == y_test) & (pred_map["ce"] != y_test),
+    as_tuple=False,
+).reshape(-1)
+pick = torch.cat([scale_wins[:4], bw_over_ce[:4], torch.arange(8)])[:8].tolist()
+
+fig, axes = plt.subplots(1, 8, figsize=(19.0, 3.9))
+for ax, idx in zip(axes, pick):
+    img = np.clip(X_test[idx].numpy() * std_rgb + mean_rgb, 0.0, 1.0).transpose(1, 2, 0)
+    ax.imshow(img)
+    gt = FINE_NAMES[int(y_test[idx].item())]
+    lines = [
+        f"GT: {gt}",
+        f"CE: {FINE_NAMES[int(pred_map['ce'][idx].item())]}",
+        f"d16: {FINE_NAMES[int(pred_map['bw_16'][idx].item())]}",
+        f"d32: {FINE_NAMES[int(pred_map['bw_32'][idx].item())]}",
+        f"d64: {FINE_NAMES[int(pred_map['bw_64'][idx].item())]}",
+        f"d96: {FINE_NAMES[int(pred_map['bw_96'][idx].item())]}",
+        f"d128: {FINE_NAMES[int(pred_map['bw_128'][idx].item())]}",
+        f"d192: {FINE_NAMES[int(pred_map['bw_192'][idx].item())]}",
+    ]
+    ax.set_title("\n".join(lines), fontsize=6.6)
+    ax.axis("off")
+
+plt.suptitle("Qualitative CIFAR-100 Progression Across Bures–Wasserstein Width $d_L$ (16 → 192) vs. Cross-Entropy", y=1.08, fontsize=12.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+---
+
+## Ablation 2 (CIFAR-100, $d_L = 192$): Native Geometric Regularization for Bures–Wasserstein vs. Cross-Entropy
+
+### Motivation from Ablation 1
+In Ablation 1, `BW (192)` reached **`51.25%` Train Top-1** (14.7 pp *higher* than Cross-Entropy's `36.55%`), yet lagged on held-out Test Top-1 (`24.28%` vs. `29.16%`) because of a **`26.97%` train–test generalization gap** (vs. `7.39%` for Cross-Entropy).
+
+Rather than reaching for generic MLP tricks, we test **all 7 regularization mechanisms native to the 2D-slice Bures–Wasserstein SPD geometry**—individually and in two combined recipes—holding the backbone (`SimpleCifarCNN`), dataset (`10,000` train / `5,000` test), output width ($d_L = 192$), epochs (`30`), and seed (`7`) strictly fixed:
+
+1. **Stiefel Slice Jitter (`3N`)**: Perturbs $Q_{\text{train}} = \operatorname{QR}(Q_0 + \sigma\, U_{3:32} Z)\sqrt{d_0}$ on $\mathrm{St}(2, d_0)$ (plus random global sign $\pm Q_0$, an exact symmetry of $g = J_Q^T J_Q$), preventing memorization along a single frozen 2-plane.
+2. **SPD Fiber Dropout (`3N`)**: Randomly drops entire $2\times 2$ SPD fibers ($p = 0.20$) on each batch—stochastic sub-manifold projection $(\mathrm{Sym}^+_2)^{96} \to (\mathrm{Sym}^+_2)^{K'}$ preserving $O(2)$ invariance on every surviving fiber.
+3. **Multi-Scale Tangent Radius $h$ (`3N`)**: Samples $h \sim \mathrm{LogUniform}(10^{-3}, 0.10)$ per batch (with random global sign), forcing the secant pullback metric to remain stable across infinitesimal and mesoscopic balls around each image.
+4. **Fiber-Width Factorization (`3N`, $K=48, f_{\text{dim}}=4$)**: Holds $d_L = 192$ and `97,752` parameters strictly identical, trading 96 2-channel fibers (`288` DoF) for 48 4-channel fibers (`144` DoF, still an **exact 99-simplex**, with richer $O(4)$ internal gauge invariance per fiber).
+5. **BW Barycenter Shrinkage + Voronoi Smoothing (`3N`)**: Combines Voronoi label smoothing ($\epsilon = 0.10$) with a gentle pull toward the isotropic Fréchet barycenter $\bar{G} = \bar{\sigma}^2 I_2$ ($\lambda_{\text{bary}} = 0.25$).
+6. **McCann Geodesic Mixup (`3N`)**: Blends image pairs $\tilde{x} = (1-\lambda) x_i + \lambda x_j$ ($\alpha = 0.25$) and anchors $g(\tilde{x})$ onto the **exact optimal-transport geodesic** $G^*_{y_i \to y_j}(\lambda)$ connecting the two prototype ellipses.
+7. **Central-Difference Flatness Penalty (`5N` train / `3N` infer)**: Expands the training stencil to $(x, x \pm h q_1, x \pm h q_2)$ at $h_K = 2\times 10^{-2}$, upgrading $J_Q$ to $O(h^2)$ central differences while penalizing extrinsic slice curvature $\frac{1}{2}(\|h_{11}\|^2 + \|h_{22}\|^2)$ directly ($\lambda_{\text{flat}} = 1.50$). Inference still uses the standard **`3N`** forward stencil (zero inference overhead!).
+8. **Combo `3N` (Zero Extra FLOPs)**: Combines Stiefel Slice Jitter + SPD Fiber Dropout + Multi-Scale $h$ + Barycenter & Voronoi Smoothing at identical `3N` training cost.
+9. **Combo `5N` (Flatness + Slice Jitter + Barycenter & Voronoi Smoothing)**: Combines the strongest curvature, slice, and SPD-target regularizers (`5N` train, `3N` infer).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+from diffgeom.geometry import (
+    compute_pca_tangent_basis,
+    sample_stiefel_2frame,
+    compute_2d_slice_central_jacobian_and_flatness,
+)
+
+# Compute top-32 orthonormal PCA tangent subspace for Stiefel slice jitter
+U_PCA_32 = compute_pca_tangent_basis(X_train, rank=32)
+
+DL_REG = 192
+K_96 = 96
+K_48 = 48
+PROTOS_96 = PROTOS_BY_DL[DL_REG]
+PROTOS_48 = build_bures_wasserstein_prototypes(
+    C_CLASSES, scale=BW_SCALE * math.sqrt(2.0), n_fibers=K_48, metric_mode="euclidean", seed=0, dtype=torch.float32
+)
+
+T_96, A_96 = PROTO_STATS[DL_REG]["temp"], PROTO_STATS[DL_REG]["anchor"]
+# For f_dim = 4, per-fiber scale^2 is 2x larger -> scale T and A by 0.5 to match exact logit variance
+T_48, A_48 = (TEMP_BASE / math.sqrt(float(K_48))) * 0.5, (ANCHOR_BASE / float(K_48)) * 0.5
+
+# (key, label, short_name, stencil, protos, temp, anc, color, reg_kwargs)
+REG_SPECS = [
+    ("reg_slice",   "1. Stiefel Slice Jitter (0.15)",      "Slice Jitter", "3N", PROTOS_96, T_96, A_96, "#17becf",
+     dict(slice_jitter=0.15, pca_basis=U_PCA_32, random_slice_sign=True)),
+    ("reg_fdrop",   "2. SPD Fiber Dropout (p=0.20)",       "Fiber Drop",   "3N", PROTOS_96, T_96, A_96, "#ff7f0e",
+     dict(fiber_dropout=0.20)),
+    ("reg_hscale",  "3. Multi-Scale Radius h (..0.10)",    "Multi-Scale h","3N", PROTOS_96, T_96, A_96, "#bcbd22",
+     dict(h_max=0.10, random_slice_sign=True)),
+    ("reg_factor",  "4. Fiber Factorization (K=48, f=4)",  "Factor f=4",   "3N", PROTOS_48, T_48, A_48, "#8c564b",
+     dict()),
+    ("reg_bary",    "5. Barycenter + Voronoi Smooth",      "Bary+Smooth",  "3N", PROTOS_96, T_96, A_96, "#e377c2",
+     dict(label_smoothing=0.10, barycenter_weight=0.25)),
+    ("reg_mixup",   "6. McCann Geodesic Mixup (a=0.25)",   "Geod. Mixup",  "3N", PROTOS_96, T_96, A_96, "#9467bd",
+     dict(mixup_alpha=0.25)),
+    ("reg_flat",    "7. Central-Diff Flatness (w=1.5)",    "Flatness 5N",  "5N", PROTOS_96, T_96, A_96, "#2ca02c",
+     dict(flatness_weight=1.50, h_flat=2e-2)),
+    ("reg_combo3n", "8. Combo 3N (Jit+Drop+h+Bary/LS)",    "Combo 3N",     "3N", PROTOS_96, T_96, A_96, "#393b79",
+     dict(slice_jitter=0.15, pca_basis=U_PCA_32, random_slice_sign=True, fiber_dropout=0.15, h_max=0.08, label_smoothing=0.10, barycenter_weight=0.25)),
+    ("reg_combo5n", "9. Combo 5N (Flat+Jit+Bary/LS)",      "Combo 5N",     "5N", PROTOS_96, T_96, A_96, "#d62728",
+     dict(flatness_weight=1.50, h_flat=2e-2, slice_jitter=0.15, pca_basis=U_PCA_32, random_slice_sign=True, label_smoothing=0.10, barycenter_weight=0.25)),
+]
+
+def eval_bw_general(mdl: nn.Module, protos: torch.Tensor, X_in: torch.Tensor, y_in: torch.Tensor, frame_use: torch.Tensor = FRAME_2D, eval_bs: int = 256):
+    K_p = protos.shape[1]
+    f_dim = DL_REG // K_p
+    eye2 = torch.eye(2, dtype=X_in.dtype)[None, None, :, :]
+    scores_l = []
+    with torch.no_grad():
+        for i in range(0, X_in.shape[0], eval_bs):
+            xb = X_in[i : i + eval_bs]
+            J = compute_2d_slice_jacobian(mdl, xb, frame_2d=frame_use, use_fd=USE_FD, h=FD_STEP).reshape(xb.shape[0], K_p, f_dim, 2)
+            g = torch.einsum("nkai,nkaj->nkij", J, J) + 1e-6 * eye2
+            scores_l.append(-compute_bures_wasserstein_dist_sq(g, protos))
+    sc = torch.cat(scores_l, dim=0)
+    p1 = sc.argmax(dim=-1)
+    t1 = (p1 == y_in).float().mean().item() * 100.0
+    t5 = (torch.topk(sc, k=5, dim=-1).indices == y_in[:, None]).any(dim=-1).float().mean().item() * 100.0
+    c20 = (FINE_TO_COARSE[p1] == FINE_TO_COARSE[y_in]).float().mean().item() * 100.0
+    return t1, t5, c20, sc
+
+# Seed Ablation 2 results with the two Ablation 1 references (CE and unregularized BW 192)
+reg_models = {"ce": trained_models["ce"], "bw_unreg": trained_models["bw_192"]}
+reg_histories = {"ce": histories["ce"], "bw_unreg": histories["bw_192"]}
+reg_scores = {"ce": test_scores["ce"], "bw_unreg": test_scores["bw_192"]}
+reg_summary = {
+    "ce": {
+        "label": "Ref A. Cross-Entropy Baseline (d_L=100)",
+        "short": "CE (100)",
+        "stencil": "1N",
+        "train_top1": summary["ce"]["train_top1"],
+        "test_top1": summary["ce"]["test_top1"],
+        "test_top5": summary["ce"]["test_top5"],
+        "test_coarse": summary["ce"]["test_coarse"],
+        "gen_gap": summary["ce"]["gen_gap"],
+        "train_time_s": summary["ce"]["train_time_s"],
+        "color": "#1f77b4",
+    },
+    "bw_unreg": {
+        "label": "Ref B. Unregularized BW (d_L=192)",
+        "short": "BW Unreg",
+        "stencil": "3N",
+        "train_top1": summary["bw_192"]["train_top1"],
+        "test_top1": summary["bw_192"]["test_top1"],
+        "test_top5": summary["bw_192"]["test_top5"],
+        "test_coarse": summary["bw_192"]["test_coarse"],
+        "gen_gap": summary["bw_192"]["gen_gap"],
+        "train_time_s": summary["bw_192"]["train_time_s"],
+        "color": "#222222",
+    },
+}
+
+for key, label, sname, stencil, protos, temp, anc, col, rkw in REG_SPECS:
+    mdl = SimpleCifarCNN(out_dim=DL_REG, channels=CNN_CHANNELS, seed=SEED)
+    opt = torch.optim.AdamW(mdl.parameters(), lr=3e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
+    g_perm = torch.Generator().manual_seed(SEED)
+    g_reg = torch.Generator().manual_seed(123)
+
+    loss_h, top1_h, top5_h, ep_h = [], [], [], []
+    t_s = time.perf_counter()
+    for ep in range(EPOCHS):
+        perm = torch.randperm(X_train.shape[0], generator=g_perm)
+        el, nb = 0.0, 0
+        for i in range(0, X_train.shape[0], BATCH_SIZE):
+            idx = perm[i : i + BATCH_SIZE]
+            xb, yb = X_train[idx], y_train[idx]
+            fm = torch.rand(xb.shape[0], generator=g_perm) < 0.5
+            if fm.any():
+                xb = xb.clone()
+                xb[fm] = torch.flip(xb[fm], dims=[-1])
+            opt.zero_grad(set_to_none=True)
+            loss, _ = bures_wasserstein_loss(
+                mdl, xb, yb, protos, frame_2d=FRAME_2D, metric_mode="euclidean",
+                use_fd=USE_FD, h=FD_STEP, temperature=temp, anchor_weight=anc,
+                generator=g_reg, **rkw,
+            )
+            loss.backward()
+            opt.step()
+            el += loss.item()
+            nb += 1
+        sched.step()
+        loss_h.append(el / max(nb, 1))
+        if ep in eval_check_epochs:
+            t1, t5, _, _ = eval_bw_general(mdl, protos, X_test[:2000], y_test[:2000])
+            top1_h.append(t1)
+            top5_h.append(t5)
+            ep_h.append(ep + 1)
+
+    t_tot = time.perf_counter() - t_s
+    te_t1, te_t5, te_c, te_sc = eval_bw_general(mdl, protos, X_test, y_test)
+    tr_t1, _, _, _ = eval_bw_general(mdl, protos, X_train[:2000], y_train[:2000])
+
+    reg_models[key] = mdl
+    reg_histories[key] = {"loss": loss_h, "top1": top1_h, "top5": top5_h, "ep": ep_h}
+    reg_scores[key] = te_sc
+    reg_summary[key] = {
+        "label": label,
+        "short": sname,
+        "stencil": stencil,
+        "train_top1": tr_t1,
+        "test_top1": te_t1,
+        "test_top5": te_t5,
+        "test_coarse": te_c,
+        "gen_gap": tr_t1 - te_t1,
+        "train_time_s": t_tot,
+        "color": col,
+    }
+
+ALL_REG_KEYS = ["ce", "bw_unreg"] + [s[0] for s in REG_SPECS]
+bw_ref_t1 = reg_summary["bw_unreg"]["test_top1"]
+bw_ref_t5 = reg_summary["bw_unreg"]["test_top5"]
+bw_ref_c = reg_summary["bw_unreg"]["test_coarse"]
+ce_ref_t1 = reg_summary["ce"]["test_top1"]
+
+print(
+    f"{'Configuration (d_L=192 BW vs. d_L=100 CE)':<41} | {'TrFD':>4} | {'Tr Top1':>7} | {'Te Top1':>7} | "
+    f"{'vs BW':>7} | {'vs CE':>7} | {'Te Top5':>7} | {'20-Sup':>7} | {'Gap':>6} | {'Time':>7}"
+)
+print("-" * 130)
+for key in ALL_REG_KEYS:
+    r = reg_summary[key]
+    dbw = "  ref" if key == "bw_unreg" else ("   --" if key == "ce" else f"{r['test_top1'] - bw_ref_t1:+6.2f}")
+    dce = "  ref" if key == "ce" else f"{r['test_top1'] - ce_ref_t1:+6.2f}"
+    print(
+        f"{r['label']:<41} | {r['stencil']:>4} | {r['train_top1']:6.2f}% | {r['test_top1']:6.2f}% | "
+        f"{dbw:>7} | {dce:>7} | {r['test_top5']:6.2f}% | {r['test_coarse']:6.2f}% | {r['gen_gap']:5.2f}% | {r['train_time_s']:5.1f}s"
+    )
+
+# Figure 6: 3-panel Ablation 2 dashboard (Learning Curves, Delta vs Unreg BW, Gen Gap vs Test Top-1)
+fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.6), gridspec_kw={"width_ratios": [1.05, 1.25, 1.05]})
+
+# Panel 0: Learning Curves for references + key regularizers
+curve_keys = ["ce", "bw_unreg", "reg_slice", "reg_bary", "reg_mixup", "reg_flat", "reg_combo3n", "reg_combo5n"]
+for key in curve_keys:
+    r = reg_summary[key]
+    ls = "--" if key in ("ce", "bw_unreg") else "-"
+    lw = 2.4 if key in ("ce", "bw_unreg", "reg_combo5n") else 1.8
+    mk = "^" if key == "ce" else ("s" if key == "bw_unreg" else "o")
+    axes[0].plot(
+        reg_histories[key]["ep"], reg_histories[key]["top1"],
+        marker=mk, color=r["color"], ls=ls, lw=lw, ms=3.8,
+        label=f"{r['short']} ({r['test_top1']:.1f}%)",
+    )
+axes[0].set_ylim(0.0, max(reg_summary[k]["test_top1"] for k in ALL_REG_KEYS) + 9.5)
+axes[0].set_xlabel("Epoch")
+axes[0].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[0].set_title(f"Native Regularization Learning Curves ({EPOCHS} Epochs)")
+axes[0].legend(fontsize=7.4, ncol=2, loc="upper left", framealpha=0.92)
+axes[0].grid(alpha=0.3)
+
+# Panel 1: Accuracy Delta vs Unregularized BW (192) across all 9 regularized models
+reg_only_keys = [s[0] for s in REG_SPECS]
+x_r = np.arange(len(reg_only_keys))
+wb = 0.27
+dt1 = [reg_summary[k]["test_top1"] - bw_ref_t1 for k in reg_only_keys]
+dc20 = [reg_summary[k]["test_coarse"] - bw_ref_c for k in reg_only_keys]
+dt5 = [reg_summary[k]["test_top5"] - bw_ref_t5 for k in reg_only_keys]
+axes[1].axhline(0.0, color="k", lw=1.1)
+axes[1].bar(x_r - wb, dt1, width=wb, color="#1f77b4", edgecolor="k", lw=0.6, label=r"$\Delta$ Top-1 (100-way)")
+axes[1].bar(x_r, dc20, width=wb, color="#ff7f0e", edgecolor="k", lw=0.6, label=r"$\Delta$ Superclass (20-way)")
+axes[1].bar(x_r + wb, dt5, width=wb, color="#2ca02c", edgecolor="k", lw=0.6, label=r"$\Delta$ Top-5 (100-way)")
+axes[1].axvline(6.5, color="gray", ls="--", lw=1.1, alpha=0.7)
+axes[1].set_xticks(x_r)
+axes[1].set_xticklabels([reg_summary[k]["short"] for k in reg_only_keys], rotation=28, ha="right", fontsize=8.0)
+axes[1].set_ylabel(f"Gain vs. Unreg BW (192) = {bw_ref_t1:.1f}% (pp)")
+axes[1].set_title("Accuracy Change vs. Unregularized BW (192)")
+axes[1].legend(fontsize=7.6, loc="upper left", framealpha=0.92)
+axes[1].grid(axis="y", alpha=0.3)
+
+# Panel 2: Generalization Gap vs Test Top-1 (moving toward ideal top-left CE corner!)
+gap_offsets = {
+    "ce":          (12,   -2),
+    "bw_unreg":    (-56,  18),
+    "reg_slice":   (14,    8),
+    "reg_fdrop":   (-82, -14),
+    "reg_hscale":  (14,  -12),
+    "reg_factor":  (14,  -14),
+    "reg_bary":    (14,    4),
+    "reg_mixup":   (12,    4),
+    "reg_flat":    (14,    8),
+    "reg_combo3n": (-86,   8),
+    "reg_combo5n": (-86,  12),
+}
+arr_kw = dict(arrowstyle="-", color="#666666", lw=0.75, alpha=0.8)
+for key in ALL_REG_KEYS:
+    r = reg_summary[key]
+    mk = "*" if key == "ce" else ("s" if key == "bw_unreg" else ("D" if "combo" in key else "o"))
+    sz = 230.0 if key == "ce" else (130.0 if key in ("bw_unreg", "reg_combo5n", "reg_flat") else 90.0)
+    axes[2].scatter(r["gen_gap"], r["test_top1"], s=sz, marker=mk, color=r["color"], edgecolors="k", lw=1.0, alpha=0.92, zorder=3)
+    axes[2].annotate(
+        f"{r['short']} ({r['test_top1']:.1f}%)",
+        (r["gen_gap"], r["test_top1"]),
+        textcoords="offset points", xytext=gap_offsets[key],
+        fontsize=7.4, fontweight="bold", arrowprops=arr_kw,
+    )
+# Arrow showing regularization trajectory from Unreg BW -> Combo 5N
+axes[2].annotate(
+    "", xy=(reg_summary["reg_combo5n"]["gen_gap"], reg_summary["reg_combo5n"]["test_top1"]),
+    xytext=(reg_summary["bw_unreg"]["gen_gap"], reg_summary["bw_unreg"]["test_top1"]),
+    arrowprops=dict(arrowstyle="->", color="#d62728", lw=1.8, ls="--", alpha=0.75),
+)
+axes[2].set_xlim(4.0, max(reg_summary[k]["gen_gap"] for k in ALL_REG_KEYS) + 4.5)
+axes[2].set_ylim(min(reg_summary[k]["test_top1"] for k in ALL_REG_KEYS) - 2.0, ce_ref_t1 + 3.2)
+axes[2].set_xlabel("Train–Test Generalization Gap (pp, lower is better)")
+axes[2].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[2].set_title("Generalization Gap vs. Test Accuracy (Top-Left = Ideal)")
+axes[2].grid(alpha=0.3)
+
+plt.suptitle("Ablation 2: Native Bures–Wasserstein Geometric Regularization on CIFAR-100 ($d_L = 192$ vs. Cross-Entropy)", y=1.03, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+### 2.1 Geometric Verification: Training vs. Inference Cost, Held-Out Slice Flatness & Tangent-Slice Robustness
+
+We directly verify **three structural predictions** of the native regularizers on the held-out CIFAR-100 test set:
+1. **Zero Inference Overhead for `5N` Training**: Even though `Flatness 5N` and `Combo 5N` use a `5N` symmetric stencil during training (`~1.6×` the `3N` training cost), **inference still uses the standard `3N` forward stencil** (`~19 ms / 855 MB` per 128 images—identically fast as unregularized `BW (192)`!).
+2. **Measured Extrinsic Slice Flatness**: Computing $\frac{1}{2}(\|h_{11}\|^2 + \|h_{22}\|^2)$ on held-out test images confirms whether `Flatness 5N` and `Combo 5N` genuinely flatten the learned network manifold along the 2D tangent slice.
+3. **Tangent-Slice Perturbation Robustness**: Evaluating every trained BW model on a randomly rotated 2D slice $Q_{\text{jit}}$ ($\sigma = 0.25$ on $\mathrm{St}(2, 3072)$) tests whether **Stiefel Slice Jitter** and **Combo 5N** learn geometry that generalizes across neighboring 2-planes rather than overfitting the single canonical slice $Q_0$.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# 1) Profile Training vs Inference compute & memory for CE (1N), BW Unreg (3N), Combo 3N (3N), Combo 5N (5N train / 3N infer)
+prof_reg_specs = [
+    ("ce",          "CE (1N)",        "1N", None,      None, None, {}),
+    ("bw_unreg",    "BW Unreg (3N)",  "3N", PROTOS_96, T_96, A_96, {}),
+    ("reg_combo3n", "Combo 3N (3N)",  "3N", PROTOS_96, T_96, A_96, dict(slice_jitter=0.15, pca_basis=U_PCA_32, random_slice_sign=True, fiber_dropout=0.15, h_max=0.08, label_smoothing=0.10, barycenter_weight=0.25)),
+    ("reg_combo5n", "Combo 5N (5N)",  "5N", PROTOS_96, T_96, A_96, dict(flatness_weight=1.50, h_flat=2e-2, slice_jitter=0.15, pca_basis=U_PCA_32, random_slice_sign=True, label_smoothing=0.10, barycenter_weight=0.25)),
+]
+
+prof_reg_res = {}
+for key, lbl, st, protos, temp, anc, rkw in prof_reg_specs:
+    mdl = reg_models[key]
+    def _tr_once():
+        mdl.zero_grad(set_to_none=True)
+        if key == "ce":
+            nn.CrossEntropyLoss()(mdl(X_prof_fd), y_prof_fd).backward()
+        else:
+            bures_wasserstein_loss(
+                mdl, X_prof_fd, y_prof_fd, protos, frame_2d=FRAME_2D, metric_mode="euclidean",
+                use_fd=True, h=FD_STEP, temperature=temp, anchor_weight=anc, **rkw,
+            )[0].backward()
+    def _in_once():
+        with torch.no_grad():
+            if key == "ce":
+                _ = mdl(X_prof_fd)
+            else:
+                J = compute_2d_slice_jacobian(mdl, X_prof_fd, frame_2d=FRAME_2D, use_fd=True, h=FD_STEP).reshape(PROF_BS_FD, K_96, 2, 2)
+                g = torch.einsum("nkai,nkaj->nkij", J, J) + 1e-6 * torch.eye(2)[None, None]
+                _ = -compute_bures_wasserstein_dist_sq(g, protos)
+
+    _tr_once()
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as p_tr:
+        _tr_once()
+    tr_mb = sum(e.cpu_memory_usage for e in p_tr.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+    t0 = time.perf_counter()
+    for _ in range(4):
+        _tr_once()
+    tr_ms = (time.perf_counter() - t0) * 1000.0 / 4.0
+
+    _in_once()
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as p_in:
+        _in_once()
+    in_mb = sum(e.cpu_memory_usage for e in p_in.key_averages() if e.cpu_memory_usage > 0) / (1024.0 * 1024.0)
+    t0 = time.perf_counter()
+    for _ in range(6):
+        _in_once()
+    in_ms = (time.perf_counter() - t0) * 1000.0 / 6.0
+    prof_reg_res[key] = (lbl, st, tr_ms, tr_mb, in_ms, in_mb)
+
+print(f"=== Regularizer Compute & Memory Cost (normalized to {PROF_BS_FD} imgs/batch, USE_FD=True) ===")
+print(f"{'Method':<16} | {'TrFD':>4} | {'Train ms':>8} | {'Train MB':>8} | {'InferFD':>7} | {'Infer ms':>8} | {'Infer MB':>8}")
+print("-" * 77)
+for key, *_ in prof_reg_specs:
+    lbl, st, tr_ms, tr_mb, in_ms, in_mb = prof_reg_res[key]
+    inf_st = "1N" if key == "ce" else "3N"
+    print(f"{lbl:<16} | {st:>4} | {tr_ms:8.1f} | {tr_mb:8.1f} | {inf_st:>7} | {in_ms:8.1f} | {in_mb:8.1f}")
+
+# 2) Held-out test extrinsic flatness & perturbed-slice robustness across all 10 BW models
+Q_PERT = sample_stiefel_2frame(FRAME_2D, pca_basis=U_PCA_32, slice_jitter=0.25, random_sign=False, generator=torch.Generator().manual_seed(99))
+bw_all_keys = ["bw_unreg"] + [s[0] for s in REG_SPECS]
+bw_protos_map = {"bw_unreg": PROTOS_96}
+for key, _, _, _, protos, *_ in REG_SPECS:
+    bw_protos_map[key] = protos
+
+test_flatness_vals = {}
+pert_top1_vals = {}
+print(f"\n{'BW Model (d_L=192)':<20} | {'Canon Q0 Top1':>13} | {'Pert. Q_jit Top1':>16} | {'Drop (pp)':>9} | {'Test Flatness':>13}")
+print("-" * 82)
+for key in bw_all_keys:
+    mdl = reg_models[key]
+    with torch.no_grad():
+        _, fl = compute_2d_slice_central_jacobian_and_flatness(mdl, X_test[:512], frame_2d=FRAME_2D, h=2e-2)
+    test_flatness_vals[key] = fl.item()
+    p_t1, _, _, _ = eval_bw_general(mdl, bw_protos_map[key], X_test[:2000], y_test[:2000], frame_use=Q_PERT)
+    pert_top1_vals[key] = p_t1
+    c_t1 = reg_summary[key]["test_top1"]
+    print(f"{reg_summary[key]['short']:<20} | {c_t1:12.2f}% | {p_t1:15.2f}% | {p_t1 - c_t1:+8.2f} | {fl.item():13.4f}")
+
+fig, axes = plt.subplots(1, 3, figsize=(19.5, 5.0))
+
+# Panel 0: Train vs Infer Latency & Memory (CE vs Unreg 3N vs Combo 3N vs Combo 5N)
+p_keys = [s[0] for s in prof_reg_specs]
+xp = np.arange(len(p_keys))
+w0 = 0.36
+tr_ms_p = [prof_reg_res[k][2] for k in p_keys]
+in_ms_p = [prof_reg_res[k][4] for k in p_keys]
+axes[0].bar(xp - w0 / 2, tr_ms_p, width=w0, color="#d62728", edgecolor="k", lw=0.6, alpha=0.85, label="Training Latency (ms)")
+axes[0].bar(xp + w0 / 2, in_ms_p, width=w0, color="#2ca02c", edgecolor="k", lw=0.6, alpha=0.85, label="Inference Latency (ms, 3N!)")
+for xi, trv, inv in zip(xp, tr_ms_p, in_ms_p):
+    axes[0].text(xi - w0 / 2, trv + 2.5, f"{trv:.0f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
+    axes[0].text(xi + w0 / 2, inv + 2.5, f"{inv:.0f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
+axes[0].set_ylim(0, max(tr_ms_p) * 1.18)
+axes[0].set_xticks(xp)
+axes[0].set_xticklabels([prof_reg_res[k][0] for k in p_keys], rotation=15, ha="right", fontsize=8.4)
+axes[0].set_ylabel(f"Latency (ms / {PROF_BS_FD} imgs)")
+axes[0].set_title("5N Training Overhead vs. Zero-Overhead 3N Inference")
+axes[0].legend(fontsize=7.8, loc="upper left")
+axes[0].grid(axis="y", alpha=0.3)
+
+# Panel 1: Held-Out Test Slice Curvature / Flatness across all 10 BW models
+xb_all = np.arange(len(bw_all_keys))
+fl_vals = [test_flatness_vals[k] for k in bw_all_keys]
+fl_cols = [reg_summary[k]["color"] for k in bw_all_keys]
+axes[1].bar(xb_all, fl_vals, color=fl_cols, edgecolor="k", lw=0.6, alpha=0.88)
+axes[1].set_yscale("log")
+axes[1].set_xticks(xb_all)
+axes[1].set_xticklabels([reg_summary[k]["short"] for k in bw_all_keys], rotation=30, ha="right", fontsize=7.8)
+axes[1].set_ylabel(r"Held-Out Curvature $\frac{1}{2}(\|h_{11}\|^2 + \|h_{22}\|^2)$ (log)")
+axes[1].set_title("Measured Extrinsic Slice Flatness on Test Images")
+axes[1].grid(axis="y", alpha=0.3, which="both")
+
+# Panel 2: Canonical Q0 vs Perturbed Slice Q_jit Accuracy
+w2 = 0.38
+c_vals = [reg_summary[k]["test_top1"] for k in bw_all_keys]
+p_vals = [pert_top1_vals[k] for k in bw_all_keys]
+axes[2].bar(xb_all - w2 / 2, c_vals, width=w2, color="#1f77b4", edgecolor="k", lw=0.6, label="Canonical Slice $Q_0$")
+axes[2].bar(xb_all + w2 / 2, p_vals, width=w2, color="#ff7f0e", edgecolor="k", lw=0.6, label="Perturbed Slice $Q_{\\mathrm{jit}}$ ($\\sigma=0.25$)")
+axes[2].set_xticks(xb_all)
+axes[2].set_xticklabels([reg_summary[k]["short"] for k in bw_all_keys], rotation=30, ha="right", fontsize=7.8)
+axes[2].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
+axes[2].set_title("Tangent-Slice Perturbation Robustness")
+axes[2].legend(fontsize=7.8, loc="upper left")
+axes[2].grid(axis="y", alpha=0.3)
+
+plt.suptitle("Native Regularizer Verification: Compute Cost, Learned Manifold Flatness & Slice Robustness", y=1.03, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+### 2.2 20-Superclass Semantic Breakdown: Cross-Entropy vs. Unregularized & Regularized Bures–Wasserstein ($d_L = 192$)
+
+Finally, we inspect how the top native Bures–Wasserstein regularizers (`Slice Jitter`, `Bary+Smooth`, `Flatness 5N`, `Combo 3N`, `Combo 5N`) close the gap to `Cross-Entropy (100)` across all 20 CIFAR-100 superclasses.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+hm2_keys = ["ce", "bw_unreg", "reg_slice", "reg_bary", "reg_flat", "reg_combo3n", "reg_combo5n"]
+super_accs_2 = np.zeros((20, len(hm2_keys)), dtype=np.float64)
+y_te_coarse = FINE_TO_COARSE[y_test]
+for col_i, key in enumerate(hm2_keys):
+    preds_f = reg_scores[key].argmax(dim=-1)
+    preds_c = FINE_TO_COARSE[preds_f]
+    for sc in range(20):
+        mask = y_te_coarse == sc
+        super_accs_2[sc, col_i] = (preds_c[mask] == sc).float().mean().item() * 100.0
+
+fig, ax = plt.subplots(1, 1, figsize=(13.0, 6.6))
+vmax_hm2 = max(super_accs_2.max(), 45.0)
+im2 = ax.imshow(super_accs_2, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_hm2)
+ax.set_xticks(range(len(hm2_keys)))
+ax.set_xticklabels([reg_summary[k]["short"] for k in hm2_keys], rotation=18, ha="right", fontsize=9.2)
+ax.set_yticks(range(20))
+ax.set_yticklabels(COARSE_NAMES, fontsize=8.5)
+ax.axvline(0.5, color="white", lw=2.2)
+ax.axvline(1.5, color="white", ls="--", lw=1.4)
+ax.set_title("CIFAR-100 20-Superclass Accuracy (%): Cross-Entropy vs. Unregularized & Native-Regularized BW ($d_L = 192$)", fontsize=11.5)
+for r_i in range(20):
+    for c_i in range(len(hm2_keys)):
+        v = super_accs_2[r_i, c_i]
+        ax.text(c_i, r_i, f"{v:.1f}", ha="center", va="center", fontsize=7.6, color="white" if v > 0.58 * vmax_hm2 else "black")
+plt.colorbar(im2, ax=ax, fraction=0.032, pad=0.02, label="Superclass Accuracy (%)")
+plt.tight_layout()
+plt.show()
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "12 - Bures–Wasserstein.ipynb", cells)
+
+
 if __name__ == "__main__":
     build_notebook_01()
     build_notebook_02()
@@ -5852,3 +8863,6 @@ if __name__ == "__main__":
     build_notebook_07()
     build_notebook_08()
     build_notebook_09()
+    build_notebook_10()
+    build_notebook_11()
+    build_notebook_12()
