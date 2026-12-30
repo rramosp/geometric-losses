@@ -10750,6 +10750,602 @@ plt.show()
     build_and_execute_notebook(ROOT / "notebooks" / "16 - corruptions and adversarial robustness.ipynb", cells)
 
 
+def build_notebook_17() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 17: Few-Shot Generalization, Zero-Shot Retrieval & Cross-Domain Transfer on CIFAR-100
+
+## Research Question
+When a model trained on base classes encounters **completely unseen classes with only 1, 5, or 10 labeled examples**—or transfers frozen features across domains (`CIFAR-100-Base → CIFAR-10` and `SVHN`)—do differential-geometric losses (pure Riemannian manifolds and CE + geometric hybrids) produce **better-conditioned, higher-rank, more transferable representations** than standard Cross-Entropy and strong metric-learning baselines (`Cosine-Norm CE`)? And does adding **1st-order Riemannian pullback-metric descriptors** (Log-Euclidean SPD tangent vectors from the `3N` slice Jacobian) improve unseen-class classification beyond standard 0th-order backbone embeddings $h(x)$?
+
+### Experimental Protocol (Superclass-Disjoint, Zero Leakage)
+- **Strict Superclass-Disjoint Split (`80 Base / 20 Novel`)**: CIFAR-100's 20 semantic superclasses are split strictly into `16` base superclasses (`80` fine classes, `40,000` train / `8,000` test) and `4` completely held-out novel superclasses (`20` unseen fine classes, `12,000` episodic pool / `2,000` retrieval test)—preventing even same-superclass cousin leakage between base and novel tasks.
+- **8 Models on Identical `SimpleCifarCNN(24, 48, 96)` (`30` epochs, `40k` base images)**:
+  - *3 Classical & Metric Baselines*: `Cross-Entropy`, `CE + LS(0.1)`, and `Cosine-CE (s=16)` (strong hyperspherical few-shot baseline)
+  - *3 Pure High-DOF Geometric Manifolds*: `BW (192)`, `BW Combo 5N`, `Grassmannian Gr(2,160)`
+  - *2 Hybrid CE + Geometric Models*: `CE + BW/Flat`, `CE + Gauss/Belt`
+- **5 Frozen Few-Shot Readouts Across 600 Deterministic Episodes** (`5-way 1/5/10-shot` & `20-way 5-shot`):
+  1. `ProtoNet-Cos` (0th-order backbone cosine centroid)
+  2. `Ridge 0th` (0th-order L2-regularized closed-form linear head)
+  3. `1st-Order Pullback` (pure Log-Euclidean SPD / Grassmann pullback-metric prototype)
+  4. `Dual Proto` & `Dual Ridge` (fusing 0th-order cosine embeddings + 1st-order Riemannian pullback descriptors with zero novel-class tuning).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from diffgeom.fewshot import (
+    FS_METHOD_BY_KEY,
+    FS_METHOD_SPECS,
+    run_fewshot_and_transfer_suite,
+)
+
+t0 = time.perf_counter()
+FS = run_fewshot_and_transfer_suite(
+    epochs=30,
+    batch_size=256,
+    channels=(24, 48, 96),
+    n_episodes=600,
+    seed=7,
+    split_seed=42,
+    parallel=True,
+    use_cache=True,
+    verbose=True,
+)
+print(f"\nLoaded/completed few-shot & transfer suite [{FS['signature']}] in {time.perf_counter() - t0:.2f}s.")
+print(f"Held-out unseen novel superclasses (4 / 20 = 20 classes): {', '.join(FS['novel_superclasses'])}")
+
+# Master Table 1
+print("\n=== TABLE 1: Superclass-Disjoint Few-Shot (600 Episodes), Retrieval & Cross-Domain Transfer Summary ===")
+print(
+    f"{'Model':<16} | {'Base80':>6} || {'5w1s 0th':>8} | {'5w5s 0th':>8} | {'5w5s 1st':>8} | {'5w5s Dual':>9} | {'20w5s Dual':>10} || "
+    f"{'R@1':>5} | {'EffRk':>5} | {'C10 Lin':>7} | {'SVHN Lin':>8}"
+)
+print("-" * 128)
+prev_fam = None
+for spec in FS_METHOD_SPECS:
+    if prev_fam is not None and spec.family != prev_fam:
+        print("-" * 128)
+    prev_fam = spec.family
+    r = FS["results"][spec.key]
+    ep = r["episodic"]
+    ret = r["retrieval"]
+    tr = r["transfer"]
+    print(
+        f"{spec.short:<16} | {r['base_top1']:5.2f}% || "
+        f"{ep['5w_1s']['ridge_0th']['mean']:7.2f}% | {ep['5w_5s']['ridge_0th']['mean']:7.2f}% | "
+        f"{ep['5w_5s']['geom_pullback']['mean']:7.2f}% | {ep['5w_5s']['dual_ridge']['mean']:8.2f}% | "
+        f"{ep['20w_5s']['dual_ridge']['mean']:9.2f}% || "
+        f"{ret['retrieval_0th']['recall1']:5.1f} | {ret['effective_rank']:5.1f} | "
+        f"{tr['cifar10']['full_dual']:6.2f}% | {tr['svhn']['full_dual']:7.2f}%"
+    )
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Unseen-Class Episodic Few-Shot Classification & Readout Geometry Ablation
+
+### How to Read Figure 1
+- **Left (`8 × 4 Episodic Few-Shot Accuracy Heatmap — Dual-Order Ridge Readout`)**: Shows mean accuracy ± 95% CI across `600` unseen-class episodes (`5-way 1-shot`, `5-way 5-shot`, `5-way 10-shot`, and `20-way 5-shot`).
+- **Right (`Readout Geometry Ablation on 5-Way 5-Shot`)**: Compares all 5 frozen readouts on identical backbones (`ProtoNet-Cos`, `0th-Order Ridge`, pure `1st-Order Pullback`, `Dual Proto`, `Dual Ridge`)—testing directly whether 1st-order tangent-space geometry adds orthogonal discriminative signal on brand-new classes!
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+keys = [s.key for s in FS_METHOD_SPECS]
+n_m = len(keys)
+ep_keys = ["5w_1s", "5w_5s", "5w_10s", "20w_5s"]
+ep_lbls = ["5-Way\n1-Shot", "5-Way\n5-Shot", "5-Way\n10-Shot", "20-Way\n5-Shot"]
+read_keys = ["proto_cos", "ridge_0th", "geom_pullback", "dual_proto", "dual_ridge"]
+read_lbls = ["0th Proto\n(Cosine)", "0th Ridge\n(Linear)", "1st-Order\nPullback", "Dual-Order\nProto", "Dual-Order\nRidge"]
+
+mat_ep = np.zeros((n_m, len(ep_keys)), dtype=np.float64)
+ci_ep = np.zeros((n_m, len(ep_keys)), dtype=np.float64)
+for ri, k in enumerate(keys):
+    for ci, ek in enumerate(ep_keys):
+        d = FS["results"][k]["episodic"][ek]["dual_ridge"]
+        mat_ep[ri, ci] = d["mean"]
+        ci_ep[ri, ci] = d["ci95"]
+
+mat_rd = np.zeros((n_m, len(read_keys)), dtype=np.float64)
+for ri, k in enumerate(keys):
+    ep5 = FS["results"][k]["episodic"]["5w_5s"]
+    for ci, rk in enumerate(read_keys):
+        mat_rd[ri, ci] = ep5[rk]["mean"]
+
+fig, axes = plt.subplots(1, 2, figsize=(20.5, 6.4), sharey=True)
+
+vmin_e, vmax_e = float(mat_ep.min()) - 2.0, float(mat_ep.max()) + 2.0
+im0 = axes[0].imshow(mat_ep, aspect="auto", cmap="YlGnBu", vmin=vmin_e, vmax=vmax_e)
+axes[0].set_xticks(range(len(ep_keys)))
+axes[0].set_xticklabels(ep_lbls, fontsize=9.0)
+axes[0].set_yticks(range(n_m))
+axes[0].set_yticklabels([FS_METHOD_BY_KEY[k].short for k in keys], fontsize=9.0)
+axes[0].axhline(2.5, color="white", lw=2.4)
+axes[0].axhline(5.5, color="white", lw=2.4)
+for ri in range(n_m):
+    for ci in range(len(ep_keys)):
+        v = mat_ep[ri, ci]
+        c_v = ci_ep[ri, ci]
+        col_best = float(mat_ep[:, ci].max())
+        axes[0].text(
+            ci, ri, f"{v:.1f}%\n±{c_v:.1f}", ha="center", va="center", fontsize=8.0,
+            fontweight="bold" if abs(v - col_best) < 1e-6 else "normal",
+            color="white" if v > (vmin_e + 0.56 * (vmax_e - vmin_e)) else "black",
+        )
+axes[0].set_title("Unseen-Class Few-Shot Accuracy (Dual-Order Ridge, 600 Episodes)", fontsize=10.8, fontweight="bold")
+plt.colorbar(im0, ax=axes[0], fraction=0.036, pad=0.02, label="Accuracy (%)")
+
+vmin_r, vmax_r = float(mat_rd.min()) - 2.0, float(mat_rd.max()) + 2.0
+im1 = axes[1].imshow(mat_rd, aspect="auto", cmap="YlGnBu", vmin=vmin_r, vmax=vmax_r)
+axes[1].set_xticks(range(len(read_keys)))
+axes[1].set_xticklabels(read_lbls, fontsize=8.8)
+axes[1].axhline(2.5, color="white", lw=2.4)
+axes[1].axhline(5.5, color="white", lw=2.4)
+axes[1].axvline(1.5, color="white", lw=1.8)
+axes[1].axvline(2.5, color="white", lw=1.8)
+for ri in range(n_m):
+    row_best = int(np.argmax(mat_rd[ri]))
+    for ci in range(len(read_keys)):
+        v = mat_rd[ri, ci]
+        axes[1].text(
+            ci, ri, f"{v:.2f}%", ha="center", va="center", fontsize=8.3,
+            fontweight="bold" if ci == row_best else "normal",
+            color="white" if v > (vmin_r + 0.56 * (vmax_r - vmin_r)) else "black",
+        )
+axes[1].set_title("Readout Geometry Ablation on 5-Way 5-Shot (0th vs. 1st vs. Dual-Order)", fontsize=10.8, fontweight="bold")
+plt.colorbar(im1, ax=axes[1], fraction=0.036, pad=0.02, label="5-Way 5-Shot Accuracy (%)")
+
+plt.suptitle("Superclass-Disjoint CIFAR-100 Few-Shot Generalization Across All 8 Models", y=1.02, fontsize=13.2)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Zero-Shot Metric Retrieval & Unseen Manifold Geometry (`Effective Rank`, `Fisher Ratio`, `Cosine Gap`)
+
+Do geometric losses avoid neural collapse and preserve a higher-rank, better-separated representation manifold on classes never seen during training? Figure 2 evaluates zero-shot nearest-neighbor retrieval (`Recall@1` on `2,000` held-out unseen test images), **Effective Representation Rank** $\exp(H(\sigma^2))$ (out of 96 backbone dimensions), and unseen-class cosine separation.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(1, 3, figsize=(21.0, 5.8))
+y_pos = np.arange(n_m)
+cols = [FS_METHOD_BY_KEY[k].color for k in keys]
+
+# Panel 0: Zero-Shot Retrieval Recall@1 (0th-order vs Dual-order)
+r1_0 = [FS["results"][k]["retrieval"]["retrieval_0th"]["recall1"] for k in keys]
+r1_d = [FS["results"][k]["retrieval"]["retrieval_dual"]["recall1"] for k in keys]
+axes[0].barh(y_pos - 0.17, r1_0, height=0.32, color=cols, alpha=0.45, edgecolor=cols, lw=1.0, label="0th-Order Cosine")
+axes[0].barh(y_pos + 0.17, r1_d, height=0.32, color=cols, alpha=0.92, edgecolor="k", lw=0.6, label="Dual-Order (0th + 1st)")
+axes[0].axhline(2.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[0].axhline(5.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[0].set_yticks(y_pos)
+axes[0].set_yticklabels([FS_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+axes[0].invert_yaxis()
+max_r1 = max(max(r1_0), max(r1_d))
+for i_m, (v0, vd) in enumerate(zip(r1_0, r1_d)):
+    axes[0].text(max(v0, vd) + max_r1 * 0.015, i_m, f"{v0:.1f}% / {vd:.1f}%", va="center", fontsize=7.8)
+axes[0].set_xlim(0.0, max_r1 * 1.44)
+axes[0].set_xlabel("Zero-Shot Nearest-Neighbor Recall@1 (%)")
+axes[0].set_title("Unseen-Class Zero-Shot Metric Retrieval", fontsize=10.8, fontweight="bold")
+axes[0].legend(fontsize=7.8, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, framealpha=0.92)
+axes[0].grid(axis="x", alpha=0.3)
+
+# Panel 1: Effective Representation Rank vs 5-Way 5-Shot Accuracy
+rk_vals = [FS["results"][k]["retrieval"]["effective_rank"] for k in keys]
+fs5_vals = [FS["results"][k]["episodic"]["5w_5s"]["dual_ridge"]["mean"] for k in keys]
+fs_p1_off = {
+    "ce_bw_flat": (7, 2),
+    "ce_ls": (7, 5),
+    "ce": (7, -10),
+    "ce_gauss_beltrami": (-88, -2),
+    "cos_ce": (-58, 6),
+    "bw_combo5n": (6, 4),
+    "bw_192": (6, -5),
+    "grass": (6, 2),
+}
+for i_m, spec in enumerate(FS_METHOD_SPECS):
+    mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
+    sz = 185 if spec.family == "Hybrid" else 95
+    axes[1].scatter(rk_vals[i_m], fs5_vals[i_m], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=0.7, zorder=5)
+    dx, dy = fs_p1_off.get(spec.key, (6, 3))
+    axes[1].annotate(
+        spec.short, (rk_vals[i_m], fs5_vals[i_m]), xytext=(dx, dy), textcoords="offset points",
+        fontsize=8.0, color=spec.color, fontweight="bold" if spec.family == "Hybrid" else "normal",
+    )
+axes[1].set_xlim(min(rk_vals) * 0.68, max(rk_vals) * 1.15)
+axes[1].set_xlabel("Unseen-Class Effective Representation Rank (max = 96)")
+axes[1].set_ylabel("5-Way 5-Shot Dual-Order Accuracy (%)")
+axes[1].set_title("Manifold Dimensionality vs. Few-Shot Accuracy", fontsize=10.8, fontweight="bold")
+axes[1].grid(alpha=0.3)
+
+# Panel 2: Unseen-Class Cosine Margin Gap (Intra - Inter) + Fisher Ratio
+gaps = [FS["results"][k]["retrieval"]["cos_gap"] for k in keys]
+fish = [FS["results"][k]["retrieval"]["fisher_ratio"] for k in keys]
+axes[2].barh(y_pos, gaps, color=cols, alpha=0.88, edgecolor="k", lw=0.6, height=0.62)
+axes[2].axhline(2.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[2].axhline(5.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[2].set_yticks(y_pos)
+axes[2].set_yticklabels([FS_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+axes[2].invert_yaxis()
+max_g = max(gaps)
+for i_m, (gv, fv) in enumerate(zip(gaps, fish)):
+    axes[2].text(gv + max_g * 0.015, i_m, f"{gv:.3f} (F={fv:.3f})", va="center", fontsize=7.8)
+axes[2].set_xlim(0.0, max_g * 1.48)
+axes[2].set_xlabel("Intra-Class − Inter-Class Cosine Similarity Gap")
+axes[2].set_title("Unseen-Class Embedding Separation & Fisher Ratio", fontsize=10.8, fontweight="bold")
+axes[2].grid(axis="x", alpha=0.3)
+
+plt.suptitle("Zero-Shot Retrieval & Representation Manifold Geometry on 20 Unseen CIFAR-100 Classes", y=1.02, fontsize=13.2)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Cross-Domain Transfer (`CIFAR-100-Base → CIFAR-10` & `CIFAR-100-Base → SVHN`)
+
+Freezing each 80-class CIFAR-100 model, we train only a closed-form ridge readout on **brand-new target domains**—**`CIFAR-10`** (near-domain natural objects) and **`SVHN`** (far-domain street-view house numbers)—at `10-shot/class`, `50-shot/class`, and `200-shot/class` (`2,000` labeled target images evaluated on `3,000` held-out test images).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(1, 2, figsize=(20.0, 5.8))
+shot_x = np.array([0, 1, 2])
+shot_lbls = ["10-Shot/cls\n(100 imgs)", "50-Shot/cls\n(500 imgs)", "Full Probe\n(2,000 imgs)"]
+
+for ax, ds_k, ttl in [
+    (axes[0], "cifar10", "Near-Domain Transfer: CIFAR-100 (80 Base) → CIFAR-10 (10-Way)"),
+    (axes[1], "svhn",    "Far-Domain Transfer: CIFAR-100 (80 Base) → SVHN Digits (10-Way)"),
+]:
+    for spec in FS_METHOD_SPECS:
+        tr = FS["results"][spec.key]["transfer"][ds_k]
+        y_0 = [tr["shot10_0th"], tr["shot50_0th"], tr["full_0th"]]
+        y_d = [tr["shot10_dual"], tr["shot50_dual"], tr["full_dual"]]
+        lw = 2.6 if spec.family == "Hybrid" else (2.1 if spec.family == "Baseline" else 1.8)
+        mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
+        ms = 7.4 if spec.family == "Hybrid" else 5.2
+        ax.plot(shot_x, y_d, color=spec.color, ls="-", lw=lw, marker=mk, ms=ms, label=f"{spec.short} (Dual {y_d[-1]:.1f}%, 0th {y_0[-1]:.1f}%)")
+        ax.plot(shot_x, y_0, color=spec.color, ls=":", lw=1.2, alpha=0.65)
+    ax.set_xticks(shot_x)
+    ax.set_xticklabels(shot_lbls, fontsize=9.0)
+    ax.set_ylabel("Target Test Top-1 Accuracy (%)")
+    ax.set_title(ttl, fontsize=10.8, fontweight="bold")
+    ax.legend(fontsize=7.4, loc="lower right", framealpha=0.92)
+    ax.grid(alpha=0.3)
+
+plt.suptitle("Cross-Domain Transfer Across Shot Regimes (Solid = Dual-Order 0th+1st, Dotted = 0th-Order Only)", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "17 - few-shot and cross-domain transfer.ipynb", cells)
+
+
+def build_notebook_18() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 18: Label-Noise Robustness, Memorization Resistance & Implicit Self-Denoising on CIFAR-100
+
+## Research Question
+Under **symmetric (`20%`, `40%`, `60%`) and realistic within-superclass asymmetric (`40%`) label corruption** on CIFAR-100 (`25,000` training images = `250/class`; `10,000` clean held-out test images, `30` epochs), do **bounded, flat, and projective differential-geometric losses**—and a new noise-robust hybrid **`GCE(q=0.5) + BW/Flat`**—resist **noisy-label memorization** and preserve clean generalization better than standard Cross-Entropy and strong classical noise-robust baselines (`CE + Label Smoothing`, `Generalized CE`, `Symmetric CE`)?
+
+### Experimental Suite (`10 Models × 5 Noise Regimes = 50 Full Runs`)
+- **4 Classical & Noise-Robust Baselines** (`1N` inference):
+  1. `Cross-Entropy` (`ce`) — unbounded log-loss (aggressive noise memorizer)
+  2. `CE + LS(0.15)` (`ce_ls`) — soft-target regularization (Lukasik et al., ICML 2020)
+  3. `GCE (q=0.5)` (`gce`) — bounded Box-Cox loss (Zhang & Sabuncu, NeurIPS 2018; calibrated to `q=0.5` for 100 classes)
+  4. `SCE (6.0/0.1)` (`sce`) — Symmetric Cross-Entropy (Wang et al., ICCV 2019 CIFAR-100 setting)
+- **3 Pure High-DOF Geometric Manifolds** (`3N` / `5N`):
+  5. `BW (192)` (`bw_192`) — unregularized 96-fiber SPD Bures–Wasserstein
+  6. `BW Combo 5N` (`bw_combo5n`) — `5N` directional flatness + Stiefel jitter + label smoothing + barycenter
+  7. `Plucker Biv.` (`plucker`) — bounded projective cosine in $[-1, +1]$ + ultra-low backbone Lipschitz
+- **3 Hybrid Models** (all `1N` inference at test time!):
+  8. `CE + BW/Flat` (`ce_bw_flat`)
+  9. `CE + Gauss/Belt` (`ce_gauss_beltrami`)
+  10. **`GCE + BW/Flat`** (`gce_bw_flat`) — combines bounded `GCE (q=0.5)` with `5N` Bures–Wasserstein & directional pullback flatness (`gce_scale=10.0` gradient-balanced).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from diffgeom.label_noise import (
+    LN_METHOD_BY_KEY,
+    LN_METHOD_SPECS,
+    NOISE_REGIMES,
+    run_label_noise_suite,
+)
+
+t0 = time.perf_counter()
+LN = run_label_noise_suite(
+    samples_per_class=250,
+    channels=(24, 48, 96),
+    epochs=30,
+    batch_size=256,
+    seed=7,
+    noise_seed=42,
+    parallel=True,
+    use_cache=True,
+    verbose=True,
+)
+print(f"\nLoaded/completed all 50 label-noise runs [{LN['signature']}] in {time.perf_counter() - t0:.2f}s.")
+
+# Master Table 1: Final Clean Test Accuracy Across All 5 Regimes + 40% Sym Memorization & Detection Diagnostics
+print("\n=== TABLE 1: CIFAR-100 Label-Noise Robustness Master Summary (25k Train / 10k Clean Test, 30 Epochs) ===")
+print(
+    f"{'Model':<16} | {'0% Cln':>6} | {'20% Sym':>7} | {'40% Sym':>7} | {'60% Sym':>7} | {'40% Asym':>8} || "
+    f"{'Peak40S':>7} | {'Drop40S':>7} | {'Mem40S':>6} | {'Deno40S':>7} | {'Det40S':>6}"
+)
+print("-" * 124)
+prev_fam = None
+for spec in LN_METHOD_SPECS:
+    if prev_fam is not None and (spec.family in ("Pure Geom", "Hybrid") and prev_fam != spec.family):
+        print("-" * 124)
+    prev_fam = spec.family
+    rr = LN["results"][spec.key]
+    r40 = rr["sym_40"]
+    print(
+        f"{spec.short:<16} | {rr['clean_0']['final_test_top1']:5.2f}% | {rr['sym_20']['final_test_top1']:6.2f}% | "
+        f"{r40['final_test_top1']:6.2f}% | {rr['sym_60']['final_test_top1']:6.2f}% | {rr['asym_40']['final_test_top1']:7.2f}% || "
+        f"{r40['peak_test_top1']:6.2f}% | {r40['memorization_drop']:+6.2f} | {r40['final_noisy_mem']:5.1f}% | "
+        f"{r40['final_noisy_true_acc']:6.2f}% | {r40['mid_detect'].get('margin_auroc', 0.5):6.3f}"
+    )
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Clean Test Accuracy Across All 5 Label-Noise Regimes (`10 × 5` Matrix & Degradation Curves)
+
+### How to Read Figure 1
+- **Left (`10 × 5 Final Clean Test Accuracy Matrix`)**: Compares all 10 models at epoch 30 across `0% Clean`, `20% / 40% / 60% Symmetric`, and `40% Within-Superclass Asymmetric` noise. White dividers separate **Classical & Noise-Robust Baselines**, **Pure Geometric Manifolds**, and **Hybrid CE/GCE + Geometric Models**.
+- **Right (`Symmetric Noise Degradation Curves: 0% → 60%` + `40% Asym` markers)**: Shows how sharply each objective degrades as symmetric noise escalates.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+keys = [s.key for s in LN_METHOD_SPECS]
+r_keys = [r.key for r in NOISE_REGIMES]
+n_m = len(keys)
+
+mat_acc = np.array(
+    [[LN["results"][k][rk]["final_test_top1"] for rk in r_keys] for k in keys],
+    dtype=np.float64,
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(20.5, 6.4), gridspec_kw={"width_ratios": [1.15, 1.0]})
+
+vmax_a = max(float(mat_acc.max()), 42.0)
+im = axes[0].imshow(mat_acc, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_a)
+axes[0].set_xticks(range(len(r_keys)))
+axes[0].set_xticklabels([r.short for r in NOISE_REGIMES], fontsize=9.0)
+axes[0].set_yticks(range(n_m))
+axes[0].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+axes[0].axhline(3.5, color="white", lw=2.4)
+axes[0].axhline(6.5, color="white", lw=2.4)
+axes[0].axvline(3.5, color="white", lw=2.0)
+for ri in range(n_m):
+    for ci in range(len(r_keys)):
+        v = mat_acc[ri, ci]
+        col_best = float(mat_acc[:, ci].max())
+        axes[0].text(
+            ci, ri, f"{v:.1f}%", ha="center", va="center", fontsize=8.3,
+            fontweight="bold" if abs(v - col_best) < 1e-6 else "normal",
+            color="white" if v > 0.56 * vmax_a else "black",
+        )
+axes[0].set_title("Final Clean Held-Out Test Top-1 Accuracy (%) Across 5 Noise Regimes", fontsize=10.8, fontweight="bold")
+plt.colorbar(im, ax=axes[0], fraction=0.036, pad=0.02, label="Clean Test Accuracy (%)")
+
+# Panel 1: Symmetric Noise Curves (0%, 20%, 40%, 60%)
+sym_x = np.array([0, 20, 40, 60])
+sym_keys = ["clean_0", "sym_20", "sym_40", "sym_60"]
+
+def _ln_style(spec):
+    if spec.family.startswith("Hybrid"):
+        return "-", 2.6, "*", 7.2, 6
+    if spec.family in ("Baseline", "Classical NR"):
+        return "--", 2.0, "^", 5.2, 5
+    return "-", 1.9, "o", 4.8, 4
+
+for spec in LN_METHOD_SPECS:
+    yv = [LN["results"][spec.key][rk]["final_test_top1"] for rk in sym_keys]
+    ls, lw, mk, ms, zo = _ln_style(spec)
+    axes[1].plot(
+        sym_x, yv, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo,
+        label=f"{spec.short} (40%S: {yv[2]:.1f}%)",
+    )
+axes[1].set_xticks(sym_x)
+axes[1].set_xticklabels(["0%", "20%", "40%", "60%"], fontsize=9.0)
+axes[1].set_xlabel("Symmetric Label-Noise Rate (%)")
+axes[1].set_ylabel("Final Clean Test Top-1 Accuracy (%)")
+axes[1].set_title("Clean Generalization Degradation Under Symmetric Label Noise", fontsize=10.8, fontweight="bold")
+axes[1].legend(fontsize=7.6, ncol=2, loc="upper right", framealpha=0.92)
+axes[1].grid(alpha=0.3)
+
+plt.suptitle("CIFAR-100 Label-Noise Robustness: Classical Noise-Robust Losses vs. Geometric & Hybrid Objectives", y=1.02, fontsize=13.2)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Early-Learning vs. Late-Memorization Trajectories (`40% Sym`, `60% Sym`, `40% Superclass-Asym`)
+
+### Mechanistic Signature of Label Memorization
+A classic phenomenon in deep learning with noisy labels (Liu et al., 2020) is **early learning followed by memorization collapse**:
+- **Top Row (`Clean Held-Out Test Accuracy vs. Epoch`)**: Models that memorize noise climb early (`ep 1–12`) and then **fall backward** in late epochs (`ep 16–30`). Noise-resistant losses continue rising monotonically or plateau flatly!
+- **Bottom Row (`Corrupted-Label Memorization % vs. Epoch`)**: Fraction of **flipped training examples** where the model predicts the **wrong assigned noisy label** (`0%` = zero noise memorization, `100%` = complete overfitting to corrupted labels).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+traj_regimes = [
+    ("sym_40", "40% Symmetric Noise"),
+    ("sym_60", "60% Symmetric Noise"),
+    ("asym_40", "40% Superclass-Asymmetric Noise"),
+]
+fig, axes = plt.subplots(2, 3, figsize=(20.5, 9.6), sharex=True)
+
+for c_i, (rk, ttl) in enumerate(traj_regimes):
+    for spec in LN_METHOD_SPECS:
+        r = LN["results"][spec.key][rk]
+        ls, lw, mk, ms, zo = _ln_style(spec)
+        axes[0, c_i].plot(r["curve_epochs"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo, label=spec.short)
+        axes[1, c_i].plot(r["curve_epochs"], r["curve_noisy_mem"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo)
+    axes[0, c_i].set_title(ttl, fontsize=11.0, fontweight="bold")
+    axes[0, c_i].grid(alpha=0.3)
+    axes[1, c_i].set_xlabel("Training Epoch")
+    axes[1, c_i].grid(alpha=0.3)
+
+axes[0, 0].set_ylabel("Clean Held-Out Test Accuracy (%) ↑")
+axes[1, 0].set_ylabel("Corrupted Training Label Memorization (%) ↓")
+
+handles, labels = axes[0, 0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="lower center", ncol=5, fontsize=8.8, frameon=True, bbox_to_anchor=(0.5, -0.04))
+plt.suptitle("Early-Learning vs. Late-Memorization Dynamics Across Noise Regimes", y=1.01, fontsize=13.4)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Peak vs. Final Collapse, Implicit Self-Denoising & Corrupted-Label Detection (`AUROC`)
+
+Even when a model trains on noisy labels, three practical properties determine its downstream utility for **data cleaning / co-teaching**:
+1. **Left (`Peak vs. Final Accuracy at 40% Sym`)**: Quantifies how much accuracy is lost without an oracle early-stopping validation set (`Drop = Peak − Final`).
+2. **Middle (`Implicit Self-Denoising`)**: On corrupted training examples whose assigned label is WRONG, how often does the trained model still predict the **true hidden clean class** (`40% Sym` vs. `40% Asym`)?
+3. **Right (`Corrupted-Label Detection AUROC at Mid-Training`)**: How accurately does each model's assigned-class margin separate **clean** from **mislabeled** training examples across all four noisy regimes?
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(1, 3, figsize=(21.0, 6.0))
+y_pos = np.arange(n_m)
+cols = [LN_METHOD_BY_KEY[k].color for k in keys]
+
+# Panel 0: Peak vs Final Clean Test Accuracy at 40% Symmetric Noise
+peak40 = [LN["results"][k]["sym_40"]["peak_test_top1"] for k in keys]
+fin40 = [LN["results"][k]["sym_40"]["final_test_top1"] for k in keys]
+axes[0].barh(y_pos, peak40, color=cols, alpha=0.30, edgecolor=cols, lw=1.0, height=0.72, label="Peak Clean Test (Oracle Early-Stop)")
+axes[0].barh(y_pos, fin40, color=cols, alpha=0.92, edgecolor="k", lw=0.6, height=0.44, label="Final Clean Test (Epoch 30)")
+axes[0].axhline(3.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[0].axhline(6.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[0].set_yticks(y_pos)
+axes[0].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.6)
+axes[0].invert_yaxis()
+max_p40 = max(peak40)
+for i_m, (pk, fn) in enumerate(zip(peak40, fin40)):
+    axes[0].text(pk + max_p40 * 0.015, i_m, f"{fn:.1f}% (Δ {fn - pk:+.1f})", va="center", fontsize=7.6)
+axes[0].set_xlim(0.0, max_p40 * 1.46)
+axes[0].set_xlabel("Clean Test Top-1 Accuracy (%)")
+axes[0].set_title("40% Sym: Peak vs. Final (Memorization Collapse)", fontsize=10.6, fontweight="bold")
+axes[0].legend(fontsize=7.6, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=1, framealpha=0.92)
+axes[0].grid(axis="x", alpha=0.3)
+
+# Panel 1: Implicit Self-Denoising (Predicting Hidden True Label on Corrupted Train Samples)
+den_s40 = [LN["results"][k]["sym_40"]["final_noisy_true_acc"] for k in keys]
+den_a40 = [LN["results"][k]["asym_40"]["final_noisy_true_acc"] for k in keys]
+axes[1].barh(y_pos - 0.17, den_s40, height=0.32, color=cols, alpha=0.92, edgecolor="k", lw=0.6, label="40% Sym (Corrupted Subset)")
+axes[1].barh(y_pos + 0.17, den_a40, height=0.32, color=cols, alpha=0.45, edgecolor=cols, lw=1.0, label="40% Asym (Corrupted Subset)")
+axes[1].axhline(3.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[1].axhline(6.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[1].set_yticks(y_pos)
+axes[1].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.6)
+axes[1].invert_yaxis()
+max_dn = max(max(den_s40), max(den_a40), 10.0)
+for i_m, (vs, va) in enumerate(zip(den_s40, den_a40)):
+    axes[1].text(max(vs, va) + max_dn * 0.015, i_m, f"{vs:.1f}% / {va:.1f}%", va="center", fontsize=7.6)
+axes[1].set_xlim(0.0, max_dn * 1.46)
+axes[1].set_xlabel("Accuracy on Hidden True Label of Corrupted Samples (%)")
+axes[1].set_title("Implicit Self-Denoising (Higher = Resists Wrong Labels)", fontsize=10.6, fontweight="bold")
+axes[1].legend(fontsize=7.6, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=1, framealpha=0.92)
+axes[1].grid(axis="x", alpha=0.3)
+
+# Panel 2: Corrupted-Label Detection AUROC Heatmap (Mid-Training Margin Detector)
+noisy_rkeys = ["sym_20", "sym_40", "sym_60", "asym_40"]
+noisy_lbls = ["20% Sym", "40% Sym", "60% Sym", "40% Asym"]
+mat_det = np.array(
+    [[LN["results"][k][rk]["mid_detect"].get("margin_auroc", 0.5) for rk in noisy_rkeys] for k in keys],
+    dtype=np.float64,
+)
+vmin_d = max(0.50, float(mat_det.min()) - 0.02)
+vmax_d = min(1.00, float(mat_det.max()) + 0.01)
+im2 = axes[2].imshow(mat_det, aspect="auto", cmap="YlGnBu", vmin=vmin_d, vmax=vmax_d)
+axes[2].set_xticks(range(len(noisy_rkeys)))
+axes[2].set_xticklabels(noisy_lbls, fontsize=8.6)
+axes[2].set_yticks(range(n_m))
+axes[2].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.6)
+axes[2].axhline(3.5, color="white", lw=2.2)
+axes[2].axhline(6.5, color="white", lw=2.2)
+for ri in range(n_m):
+    for ci in range(len(noisy_rkeys)):
+        v = mat_det[ri, ci]
+        col_best = float(mat_det[:, ci].max())
+        axes[2].text(
+            ci, ri, f"{v:.3f}", ha="center", va="center", fontsize=8.2,
+            fontweight="bold" if abs(v - col_best) < 1e-6 else "normal",
+            color="white" if v > (vmin_d + 0.56 * (vmax_d - vmin_d)) else "black",
+        )
+axes[2].set_title("Mid-Training Corrupted-Label Detection AUROC ↑", fontsize=10.6, fontweight="bold")
+plt.colorbar(im2, ax=axes[2], fraction=0.044, pad=0.02, label="Clean vs. Noisy AUROC")
+
+plt.suptitle("Memorization Collapse, Implicit Self-Denoising & Automated Label-Noise Detection", y=1.02, fontsize=13.2)
+plt.tight_layout()
+plt.show()
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "18 - label noise robustness.ipynb", cells)
+
+
 if __name__ == "__main__":
     build_notebook_01()
     build_notebook_02()
@@ -10767,3 +11363,5 @@ if __name__ == "__main__":
     build_notebook_14()
     build_notebook_15()
     build_notebook_16()
+    build_notebook_17()
+    build_notebook_18()
