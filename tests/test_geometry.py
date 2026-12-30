@@ -904,3 +904,144 @@ def test_robustness_and_ood_utilities_and_all_10_models(tmp_path) -> None:
         assert np.isfinite(rob_res["mechanistic"]["backbone_flatness"])
         assert (tmp_path / f"{spec.key}_pgd4.pt").exists()
 
+
+def test_fewshot_and_transfer_utilities_and_all_8_models() -> None:
+    import numpy as np
+
+    from diffgeom import (
+        FS_METHOD_SPECS,
+        build_superclass_fewshot_split,
+        train_and_eval_fewshot_model,
+    )
+    from diffgeom.fewshot import _sym2_log_vec
+
+    assert len(FS_METHOD_SPECS) == 8
+
+    # 1. Superclass-disjoint split has zero class and zero superclass overlap
+    f2c = np.repeat(np.arange(20, dtype=np.int64), 5)
+    split = build_superclass_fewshot_split(f2c, n_novel_superclasses=4, seed=42)
+    assert len(split["base_classes"]) == 80 and len(split["novel_classes"]) == 20
+    assert set(split["base_classes"]).isdisjoint(set(split["novel_classes"]))
+    assert set(split["base_coarse"]).isdisjoint(set(split["novel_coarse"]))
+
+    # 2. Closed-form 2x2 SPD matrix log matches torch.linalg.eigh reference
+    torch.manual_seed(0)
+    raw = torch.randn(5, 2, 2, dtype=torch.float64)
+    G = torch.einsum("nai,naj->nij", raw, raw) + 0.5 * torch.eye(2, dtype=torch.float64)
+    lg_vec = _sym2_log_vec(G)
+    ev, evec = torch.linalg.eigh(G)
+    G_log_ref = torch.einsum("nik,nk,njk->nij", evec, torch.log(ev), evec)
+    ref_vec = torch.stack([G_log_ref[:, 0, 0], (2.0**0.5) * G_log_ref[:, 0, 1], G_log_ref[:, 1, 1]], dim=-1)
+    assert torch.allclose(lg_vec, ref_vec, atol=1e-6)
+
+    # 3. End-to-end 1-epoch smoke check across ALL 8 few-shot models on tiny synthetic data
+    X_b_tr = torch.randn(20, 3, 32, 32, dtype=torch.float32)
+    y_b_tr = torch.arange(20, dtype=torch.long) % 5
+    X_b_te = torch.randn(10, 3, 32, 32, dtype=torch.float32)
+    y_b_te = torch.arange(10, dtype=torch.long) % 5
+    X_n_ep = torch.randn(36, 3, 32, 32, dtype=torch.float32)
+    y_n_ep = torch.arange(36, dtype=torch.long) % 6
+    X_n_ret = torch.randn(18, 3, 32, 32, dtype=torch.float32)
+    y_n_ret = torch.arange(18, dtype=torch.long) % 6
+    fake_tr = {
+        "toy_target": (
+            torch.randn(16, 3, 32, 32, dtype=torch.float32),
+            torch.arange(16, dtype=torch.long) % 4,
+            torch.randn(12, 3, 32, 32, dtype=torch.float32),
+            torch.arange(12, dtype=torch.long) % 4,
+        )
+    }
+    for spec in FS_METHOD_SPECS:
+        res = train_and_eval_fewshot_model(
+            method_key=spec.key,
+            X_base_tr=X_b_tr,
+            y_base_tr=y_b_tr,
+            X_base_te=X_b_te,
+            y_base_te=y_b_te,
+            X_novel_ep=X_n_ep,
+            y_novel_ep=y_n_ep,
+            X_novel_ret=X_n_ret,
+            y_novel_ret=y_n_ret,
+            transfer_datasets=fake_tr,
+            channels=(8, 16, 16),
+            epochs=1,
+            batch_size=10,
+            n_episodes=4,
+            seed=7,
+            eval_seed=42,
+        )
+        assert np.isfinite(res["final_loss"]) and 0.0 <= res["base_top1"] <= 100.0
+        assert "5w_1s" in res["episodic"] and 0.0 <= res["episodic"]["5w_1s"]["dual_ridge"]["mean"] <= 100.0
+        assert res["retrieval"]["effective_rank"] > 0.0
+        assert 0.0 <= res["transfer"]["toy_target"]["full_dual"] <= 100.0
+
+
+def test_label_noise_utilities_and_all_10_models() -> None:
+    import numpy as np
+
+    from diffgeom import (
+        LN_METHOD_SPECS,
+        NOISE_REGIMES,
+        generalized_cross_entropy_loss,
+        inject_label_noise,
+        symmetric_cross_entropy_loss,
+        train_and_eval_label_noise_run,
+    )
+
+    assert len(LN_METHOD_SPECS) == 10
+    assert len(NOISE_REGIMES) == 5
+
+    # 1. Exact symmetric & within-superclass asymmetric noise injection invariants
+    f2c = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long)
+    y_cl = torch.arange(60, dtype=torch.long) % 6
+    y_c0, m0 = inject_label_noise(y_cl, f2c, mode="clean", rate=0.0, seed=42)
+    assert torch.equal(y_c0, y_cl) and m0.all()
+
+    y_s40, ms = inject_label_noise(y_cl, f2c, mode="symmetric", rate=0.40, seed=42)
+    assert abs(float((~ms).float().mean().item()) - 0.40) < 1e-6
+    assert (y_s40[~ms] != y_cl[~ms]).all()
+
+    y_a40, ma = inject_label_noise(y_cl, f2c, mode="asymmetric_superclass", rate=0.40, seed=42)
+    assert abs(float((~ma).float().mean().item()) - 0.40) < 1e-6
+    assert (y_a40[~ma] != y_cl[~ma]).all()
+    assert torch.equal(f2c[y_a40[~ma]], f2c[y_cl[~ma]])  # strictly inside SAME superclass!
+
+    # 2. GCE & SCE losses are finite and have positive gradients
+    logits = torch.randn(8, 6, requires_grad=True)
+    y_t = torch.arange(8, dtype=torch.long) % 6
+    lg = generalized_cross_entropy_loss(logits, y_t, q=0.5)
+    ls = symmetric_cross_entropy_loss(logits, y_t)
+    assert torch.isfinite(lg) and torch.isfinite(ls)
+    (lg + ls).backward()
+    assert logits.grad is not None and logits.grad.norm().item() > 0.0
+
+    # 3. End-to-end 2-epoch smoke check across ALL 10 label-noise models under 40% asymmetric noise
+    torch.manual_seed(0)
+    n_cls = 4
+    X_tr = torch.randn(20, 3, 32, 32, dtype=torch.float32)
+    y_tr = torch.arange(20, dtype=torch.long) % n_cls
+    X_te = torch.randn(12, 3, 32, 32, dtype=torch.float32)
+    y_te = torch.arange(12, dtype=torch.long) % n_cls
+    f2c4 = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    for spec in LN_METHOD_SPECS:
+        res = train_and_eval_label_noise_run(
+            method_key=spec.key,
+            regime_key="asym_40",
+            X_train=X_tr,
+            y_train_clean=y_tr,
+            X_test=X_te,
+            y_test=y_te,
+            fine_to_coarse=f2c4,
+            channels=(8, 16, 16),
+            epochs=2,
+            batch_size=10,
+            checkpoint_epochs=(1, 2),
+            seed=7,
+            noise_seed=42,
+        )
+        assert np.isfinite(res["final_loss"])
+        assert len(res["curve_epochs"]) == 2
+        assert 0.0 <= res["final_test_top1"] <= 100.0
+        assert 0.0 <= res["final_noisy_mem"] <= 100.0
+        assert 0.0 <= res["mid_detect"]["margin_auroc"] <= 1.0
+
