@@ -8853,6 +8853,628 @@ plt.show()
     build_and_execute_notebook(ROOT / "notebooks" / "12 - Bures–Wasserstein.ipynb", cells)
 
 
+def build_notebook_13() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 13: CIFAR-100 Training-Data Scaling Ablation Across All Geometric Losses & Cross-Entropy
+
+## Research Objective
+In Notebooks 11 and 12, we benchmarked all differential-geometric classification objectives against Cross-Entropy at a single fixed CIFAR-100 training budget (`N_train = 10,000`, i.e. `100` images/class). A central open question is how **every geometric loss scales with training data volume**—from extreme few-shot regimes (`2` images/class = `200` training images) all the way up to the **entire official CIFAR-100 training set** (`500` images/class = `50,000` training images):
+
+$$\text{Samples per class } n \in \{2,\; 5,\; 10,\; 25,\; 50,\; 100,\; 250,\; 500\} \quad \Longrightarrow \quad N_{\text{train}} = 100\,n \in \{200,\; 500,\; 1{,}000,\; 2{,}500,\; 5{,}000,\; 10{,}000,\; 25{,}000,\; 50{,}000\}.$$
+
+*(Official CIFAR-100 contains 50,000 training images across 100 fine classes, capping real samples at `500` per class, plus 10,000 held-out test images = `100` per class.)*
+
+### All 15 Objectives Compared (NB 11–12 Pure Geometric Suite + 2 Hybrid CE+Geometric Legs)
+| Family | Objective | Key | Head $d_L$ | FD Stencil (Train / Infer) | Geometric Space / Decision Rule |
+|---|---|---|---:|---:|---|
+| **Baseline (1)** | 1. Cross-Entropy Baseline | `ce` | `100` | `1N` / `1N` | Coordinate logits $\arg\max_c z_c(x)$ |
+| **1D Scalar (4)** | 2. Gaussian Curvature (1D) | `curv` | `16` | `7N` / `7N` | 1D ordered bands on bounded 2D-slice $K(x)$ |
+| **1D Scalar** | 3. Volume-Element (1D) | `vol` | `16` | `3N` / `3N` | 1D ordered bands on $\log\sqrt{\det g_{\text{slice}}(x)}$ |
+| **1D Scalar** | 4. Metric Anisotropy (1D) | `aniso` | `16` | `3N` / `3N` | 1D ordered bands on $\log(\tilde{g}_{11}/\tilde{g}_{22})$ |
+| **1D Scalar** | 5. Spectral Eccentricity (1D) | `ecc` | `16` | `3N` / `3N` | 1D ordered bands on $\log(\lambda_1/\lambda_2)$ |
+| **Manifold (8)** | 6. Bures–Wasserstein (`d_L=32`) | `bw` | `32` | `3N` / `3N` | 16-fiber SPD $(\mathrm{Sym}^+_2)^{16}$ (NB 11 baseline) |
+| **Manifold** | 7. Bures–Wasserstein (`d_L=192`) | `bw_192` | `192` | `3N` / `3N` | 96-fiber SPD $(\mathrm{Sym}^+_2)^{96}$, exact 99-simplex (NB 12 Abl. 1) |
+| **Manifold** | 8. BW Combo 5N (`d_L=192`) | `bw_combo5n` | `192` | `5N` / `3N` | 96-fiber SPD + Flatness 5N + Stiefel Jitter + Barycenter/Smooth (NB 12 Abl. 2) |
+| **Manifold** | 9. Hyperboloid DeWitt (16-fib) | `dewitt` | `32` | `3N` / `3N` | 16-fiber affine-invariant DeWitt metric on $(\mathrm{Sym}^+_2)^{16}$ |
+| **Manifold** | 10. Beltrami Shear (16-fib) | `beltrami` | `64` | `3N` / `3N` | 16-fiber scale-invariant Poincaré disk $\mathbb{D}^{16}$ |
+| **Manifold** | 11. Grassmannian Gauss Map | `grass` | `200` | `3N` / `3N` | Unoriented 2-plane chordal Voronoi on $\mathrm{Gr}(2, 200)$ |
+| **Manifold** | 12. Plücker Bivector | `plucker` | `200` | `3N` / `3N` | Oriented 2-bivector Cauchy–Binet cosine on $\Lambda^2 \mathbb{R}^{200}$ |
+| **Manifold** | 13. Discrete Gauss Turning | `turning` | `200` | `3N` / `3N` | Prototype-free contrastive Grassmannian turning + Fréchet centroids |
+| **Hybrid (2)** | 14. Hybrid CE + BW/Flatness | `ce_bw_flat` | `100+192` | `5N` / `1N` | Shared backbone: CE logits + $0.20\,\mathcal{L}_{\text{BW-96}} + 0.05\,\mathcal{L}_{\text{flat}}$ (Stiefel jitter); `1N` CE inference |
+| **Hybrid** | 15. Hybrid CE + Gauss/Beltrami | `ce_gauss_beltrami` | `100+200+64` | `3N` / `1N` | Shared backbone: CE logits + $0.35(\tfrac{1}{2}\mathcal{L}_{\text{Grass}} + \tfrac{1}{2}\mathcal{L}_{\text{Beltrami}})$ (Stiefel jitter); `1N` CE inference |
+
+### Strictly Nested, Zero-Leakage Protocol & Adaptive Small-$n$ Schedule
+1. **Strictly Nested Class-Balanced Subsets**: A single deterministic per-class shuffle (`seed = 42`) constructs nested subsets so $\mathcal{D}_{2} \subset \mathcal{D}_{5} \subset \cdots \subset \mathcal{D}_{500}$ with zero subset-sampling jitter.
+2. **Zero-Leakage Tangent Slices**: For every regime $n$, the canonical 2D PCA tangent slice $Q_{\mathrm{rms}}(n) = \sqrt{3072}\,Q_0(n)$ (and the 32-dim PCA basis $U_{32}(n)$ for `BW Combo 5N` and both Hybrid legs) is computed **exclusively from $\mathcal{D}_n$**.
+3. **Full Held-Out Evaluation**: All 120 models (`15 × 8`) are evaluated on the **entire official 10,000-image CIFAR-100 test set** (`100` images/class).
+4. **Adaptive Small-$n$ Step Floor**: Uses `30` epochs and `batch_size = 256` for $n \ge 50$ (reproducing Notebooks 11 & 12 at $n = 100$), while enforcing a minimum floor of `600` optimizer steps at $n \in \{2, 5, 10, 25\}$ (with `batch_size = min(256, N_train)`) so few-shot models genuinely converge instead of stopping after 30 gradient updates.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import math
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import torch
+import matplotlib.pyplot as plt
+
+from diffgeom.geometry import (
+    get_cifar100_dataset,
+    compute_canonical_2frame,
+)
+from diffgeom.data_ablation import (
+    METHOD_SPECS,
+    METHOD_BY_KEY,
+    SAMPLES_PER_CLASS_DEFAULT,
+    build_nested_cifar100_indices,
+    compute_ablation_schedule,
+    compute_slice_principal_angles,
+    run_cifar100_data_ablation,
+)
+
+# Shared experiment configuration
+SAMPLES_PER_CLASS = list(SAMPLES_PER_CLASS_DEFAULT)  # [2, 5, 10, 25, 50, 100, 250, 500]
+CNN_CHANNELS = (24, 48, 96)
+MAX_BATCH_SIZE = 256
+BASE_EPOCHS = 30
+MIN_OPT_STEPS = 600
+USE_FD = True
+SEED = 7
+DATA_SEED = 42
+
+t0 = time.perf_counter()
+X_train_full, y_train_full, X_test_full, y_test_full, meta = get_cifar100_dataset(
+    n_train=None, n_test=None, seed=DATA_SEED, dtype=torch.float32, return_meta=True
+)
+FINE_NAMES = meta["fine_names"]
+COARSE_NAMES = meta["coarse_names"]
+FINE_TO_COARSE = meta["fine_to_coarse"]
+t_load = time.perf_counter() - t0
+
+# Build strictly nested per-class subsets and measure empirical 2D PCA slice convergence vs full Q_0(500)
+NESTED_INDICES = build_nested_cifar100_indices(y_train_full, samples_per_class=SAMPLES_PER_CLASS, seed=DATA_SEED)
+Q_FULL = compute_canonical_2frame(X_train_full[torch.as_tensor(NESTED_INDICES[500], dtype=torch.long)])
+
+schedule_rows = []
+print(
+    f"Full CIFAR-100 loaded in {t_load:.2f}s | Train: {tuple(X_train_full.shape)} (500/class), "
+    f"Test: {tuple(X_test_full.shape)} (100/class), Fine=100, Superclasses=20\n"
+)
+print(
+    f"{'n/cls':>5} | {'N_train':>7} | {'BS':>3} | {'Steps/Ep':>8} | {'Epochs':>6} | {'Tot Steps':>9} | "
+    f"{'theta1(deg)':>11} | {'theta2(deg)':>11} | {'d_chord(Qn,Q500)':>16}"
+)
+print("-" * 102)
+
+prev_set = set()
+for n_pc in SAMPLES_PER_CLASS:
+    idx_n = NESTED_INDICES[n_pc]
+    cur_set = set(idx_n.tolist())
+    assert prev_set.issubset(cur_set), f"Subsets not nested at n={n_pc}"
+    assert int(np.bincount(y_train_full.numpy()[idx_n], minlength=100).min()) == n_pc
+    prev_set = cur_set
+
+    sc = compute_ablation_schedule(
+        n_per_class=n_pc, n_classes=100, max_batch_size=MAX_BATCH_SIZE,
+        base_epochs=BASE_EPOCHS, min_opt_steps=MIN_OPT_STEPS,
+    )
+    Q_n = compute_canonical_2frame(X_train_full[torch.as_tensor(idx_n, dtype=torch.long)])
+    th1, th2, ch = compute_slice_principal_angles(Q_n, Q_FULL)
+    sc.update({"theta1_deg": th1, "theta2_deg": th2, "chord_dist": ch})
+    schedule_rows.append(sc)
+    print(
+        f"{n_pc:5d} | {sc['n_train']:7d} | {sc['batch_size']:3d} | {sc['steps_per_epoch']:8d} | "
+        f"{sc['epochs']:6d} | {sc['total_steps']:9d} | {th1:11.2f} | {th2:11.2f} | {ch:16.4f}"
+    )
+
+# Diagnostic Figure 0: Canonical 2D PCA Slice Convergence & Adaptive Step Schedule
+fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.4))
+
+n_arr = np.array(SAMPLES_PER_CLASS, dtype=np.float64)
+th1_arr = [r["theta1_deg"] for r in schedule_rows]
+th2_arr = [r["theta2_deg"] for r in schedule_rows]
+ch_arr = [r["chord_dist"] for r in schedule_rows]
+
+axes[0].plot(n_arr, th1_arr, marker="o", color="#1f77b4", lw=2.2, label=r"Principal angle $\theta_1$ (deg)")
+axes[0].plot(n_arr, th2_arr, marker="s", color="#d62728", lw=2.2, label=r"Principal angle $\theta_2$ (deg)")
+axes[0].set_xscale("log")
+axes[0].set_xticks(SAMPLES_PER_CLASS)
+axes[0].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS])
+axes[0].set_xlabel("Training Samples per Class $n$ (log scale)")
+axes[0].set_ylabel("Principal Angle vs. Full $Q_0(500)$ (degrees)")
+axes[0].set_title("Zero-Leakage Canonical 2D PCA Tangent Slice Stability")
+axes[0].grid(alpha=0.3, which="both")
+
+ax0_r = axes[0].twinx()
+ax0_r.plot(n_arr, ch_arr, marker="^", ls="--", color="#2ca02c", lw=1.8, label=r"Grassmann $d_{\mathrm{chord}}(Q_n, Q_{500})$")
+ax0_r.set_ylabel("Grassmann Chordal Distance", color="#2ca02c")
+ax0_r.tick_params(axis="y", labelcolor="#2ca02c")
+h1, l1 = axes[0].get_legend_handles_labels()
+h2, l2 = ax0_r.get_legend_handles_labels()
+axes[0].legend(h1 + h2, l1 + l2, fontsize=8.0, loc="upper right", framealpha=0.92)
+
+steps_arr = [r["total_steps"] for r in schedule_rows]
+ep_arr = [r["epochs"] for r in schedule_rows]
+axes[1].plot(n_arr, steps_arr, marker="o", color="#1f77b4", lw=2.3, label="Total Optimizer Steps")
+axes[1].axhline(MIN_OPT_STEPS, color="#1f77b4", ls=":", lw=1.3, alpha=0.75, label=f"Small-$n$ Floor ({MIN_OPT_STEPS} steps)")
+axes[1].set_xscale("log")
+axes[1].set_yscale("log")
+axes[1].set_xticks(SAMPLES_PER_CLASS)
+axes[1].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS])
+axes[1].set_xlabel("Training Samples per Class $n$ (log scale)")
+axes[1].set_ylabel("Total Optimizer Steps (log scale)", color="#1f77b4")
+axes[1].tick_params(axis="y", labelcolor="#1f77b4")
+axes[1].set_title("Adaptive Training Schedule (Convergence Floor + 30-Epoch Scaling)")
+axes[1].grid(alpha=0.3, which="both")
+
+ax1_r = axes[1].twinx()
+ax1_r.plot(n_arr, ep_arr, marker="s", ls="--", color="#ff7f0e", lw=2.0, label="Epochs")
+ax1_r.set_yscale("log")
+ax1_r.set_ylabel("Training Epochs (log scale)", color="#ff7f0e")
+ax1_r.tick_params(axis="y", labelcolor="#ff7f0e")
+h3, l3 = axes[1].get_legend_handles_labels()
+h4, l4 = ax1_r.get_legend_handles_labels()
+axes[1].legend(h3 + h4, l3 + l4, fontsize=8.0, loc="upper center", framealpha=0.92)
+
+plt.suptitle("Nested CIFAR-100 Data Ablation Setup: Tangent-Slice Stability & Optimizer Step Schedule", y=1.03, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+# Free full raw tensors before spawning parallel training workers
+del X_train_full, y_train_full, X_test_full, y_test_full
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Executing the Complete 13-Objective × 8-Regime CIFAR-100 Data Ablation (104 Models)
+
+### What This Experiment Does
+We train all **120** `SimpleCifarCNN(channels=(24, 48, 96))` models from identical initialization (`seed = 7`, `AdamW lr = 3e-3`, `weight_decay = 1e-4`, cosine learning-rate decay, random horizontal-flip augmentation) across every pair of:
+- **15 Objectives**: Cross-Entropy (`ce`), 4 1D Scalar Band losses (`curv`, `vol`, `aniso`, `ecc`), 8 Pure High-DOF Manifold losses (`bw`, `bw_192`, `bw_combo5n`, `dewitt`, `beltrami`, `grass`, `plucker`, `turning`), and **2 Hybrid CE+Geometric legs** (`ce_bw_flat`, `ce_gauss_beltrami`, retaining fast `1N` CE inference).
+- **8 Per-Class Sample Regimes**: $n \in \{2, 5, 10, 25, 50, 100, 250, 500\}$ (`200` to `50,000` training images).
+
+All runs execute via an isolated-subprocess, LPT-scheduled core-budget pool (`run_cifar100_data_ablation`) with deterministic per-configuration caching under `~/.cache/diffgeom/data_ablation/`, and every trained model is evaluated on all **10,000 held-out CIFAR-100 test images**.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+t_abl0 = time.perf_counter()
+ABLATION_RESULTS = run_cifar100_data_ablation(
+    samples_per_class=SAMPLES_PER_CLASS,
+    n_test=None,  # Full 10,000-image official CIFAR-100 test set
+    channels=CNN_CHANNELS,
+    max_batch_size=MAX_BATCH_SIZE,
+    base_epochs=BASE_EPOCHS,
+    min_opt_steps=MIN_OPT_STEPS,
+    use_fd=USE_FD,
+    seed=SEED,
+    data_seed=DATA_SEED,
+    parallel=True,
+    use_cache=True,
+    verbose=True,
+)
+t_abl_tot = time.perf_counter() - t_abl0
+
+# Table 1A: Master Held-Out Test Top-1 Accuracy (%) across all 15 objectives x 8 data sizes
+n_hdr = " | ".join(f"{f'n={n}':>6}" for n in SAMPLES_PER_CLASS)
+print(f"\n=== TABLE 1A: CIFAR-100 Held-Out Test Top-1 Accuracy (%) — Full 10,000 Test Set ===")
+print(f"{'Method':<32} | {'FD':>2} | {n_hdr} | {'Gain':>6} | {'vs CE@500':>9}")
+print("-" * 125)
+ce_500 = ABLATION_RESULTS["ce"][500]["test_top1"]
+for spec in METHOD_SPECS:
+    row = ABLATION_RESULTS[spec.key]
+    vals = " | ".join(f"{row[n]['test_top1']:5.2f}%" for n in SAMPLES_PER_CLASS)
+    gain = row[500]["test_top1"] - row[2]["test_top1"]
+    d_ce = "      ref" if spec.key == "ce" else f"{row[500]['test_top1'] - ce_500:+8.2f}%"
+    print(f"{spec.label:<32} | {spec.stencil:>2} | {vals} | {gain:+5.1f}% | {d_ce}")
+
+# Table 1B: Landmark Top-5 (%) & 20-Superclass (%) at n = 2, 10, 100, 500
+lm_ns = [2, 10, 100, 500]
+print(f"\n=== TABLE 1B: Top-5 Accuracy (%) & 20-Superclass Accuracy (%) at Landmark Regimes ===")
+t5_hdr = " | ".join(f"{f'T5@{n}':>6}" for n in lm_ns)
+sc_hdr = " | ".join(f"{f'20S@{n}':>6}" for n in lm_ns)
+print(f"{'Method':<22} | {t5_hdr} || {sc_hdr}")
+print("-" * 97)
+for spec in METHOD_SPECS:
+    row = ABLATION_RESULTS[spec.key]
+    t5s = " | ".join(f"{row[n]['test_top5']:5.2f}%" for n in lm_ns)
+    scs = " | ".join(f"{row[n]['test_coarse']:5.2f}%" for n in lm_ns)
+    print(f"{spec.short:<22} | {t5s} || {scs}")
+
+# Table 1C: Generalization Gap (Train - Test, pp) & Margin AUROC at key regimes
+gap_ns = [2, 25, 100, 250, 500]
+print(f"\n=== TABLE 1C: Train–Test Generalization Gap (pp) & Selective Margin AUROC ===")
+g_hdr = " | ".join(f"{f'Gap@{n}':>7}" for n in gap_ns)
+a_hdr = " | ".join(f"{f'AUC@{n}':>7}" for n in [10, 100, 500])
+print(f"{'Method':<22} | {g_hdr} || {a_hdr}")
+print("-" * 105)
+for spec in METHOD_SPECS:
+    row = ABLATION_RESULTS[spec.key]
+    gs = " | ".join(f"{row[n]['gen_gap']:+7.1f}" for n in gap_ns)
+    aucs = " | ".join(f"{row[n]['margin_auroc']:7.3f}" for n in [10, 100, 500])
+    print(f"{spec.short:<22} | {gs} || {aucs}")
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Primary Data Scaling Laws: Top-1, Top-5 & 20-Superclass Accuracy vs. Training Data ($n = 2 \to 500$)
+
+### How to Read These Scaling Charts
+- **Figure 2A (Top, All 15 Objectives)**: Semi-log scaling curves of **Test Top-1 (100-way)**, **Test Top-5 (100-way)**, and **20-Superclass accuracy** as training data grows $250\times$ from `2` to `500` images per class:
+  - Dashed blue (`^`) = **Cross-Entropy Baseline (`CE`)**
+  - Dotted curves (`s`) = **Group A (4 1D Scalar Band Losses)** — testing whether 50,000 images break the 1D band bottleneck or confirm it as purely topological
+  - Solid curves (`o` / `D`) = **Group B (8 Pure High-DOF Riemannian & Product-Manifold Losses)** — highlighting `BW Combo 5N` (bold black diamond), `BW (192)` (burnt orange), `Grassmannian` (red), `Plücker` (cyan), `BW (32)` (purple), `DeWitt` (pink), `Beltrami` (indigo), and prototype-free `Gauss Turning` (forest green)
+  - Bold star curves (`★`) = **Group C (2 Hybrid CE+Geometric Auxiliary Legs)** — `CE + BW/Flat` (magenta) and `CE + Gauss/Belt` (bright teal), testing whether combining 0th-order CE logits with 1st/2nd-order geometric auxiliary heads beats standalone Cross-Entropy while keeping `1N` inference speed.
+- **Figure 2B (Bottom, Head-to-Head vs. Cross-Entropy)**:
+  - **Signed Gap (`Acc - Acc_CE`)** and **Relative Retention (`Acc / Acc_CE`)** reveal where pure geometric manifolds track CE and where Hybrid CE+Geometric legs break **above `0.0 pp` / `100%`**!
+  - **Log-Linear Scaling Slope (`pp gained per doubling of training data`, $n \in [10, 500]$)** quantifies the exact data-scaling efficiency of every viable objective.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# Figure 2A: 3-Panel Primary Data Scaling Curves across ALL 15 Methods
+fig, axes = plt.subplots(1, 3, figsize=(20.5, 6.1))
+n_arr = np.array(SAMPLES_PER_CLASS, dtype=np.float64)
+
+metric_panels = [
+    ("test_top1",   "Test Top-1 Accuracy (100-way, %)",    "Top-1 Accuracy vs. Data per Class",    1.0),
+    ("test_top5",   "Test Top-5 Accuracy (100-way, %)",    "Top-5 Accuracy vs. Data per Class",    5.0),
+    ("test_coarse", "20-Superclass Accuracy (%)",          "20-Superclass Accuracy vs. Data",      5.0),
+]
+
+for ax, (m_field, ylabel, title, chance_val) in zip(axes, metric_panels):
+    ax.axhline(chance_val, color="#888888", ls=":", lw=1.0, alpha=0.8)
+    for spec in METHOD_SPECS:
+        vals = [ABLATION_RESULTS[spec.key][n][m_field] for n in SAMPLES_PER_CLASS]
+        ls = "--" if spec.key == "ce" else (":" if spec.family == "1D Scalar" else "-")
+        lw = 2.7 if spec.family == "Hybrid" else (2.6 if spec.key in ("ce", "bw_combo5n") else (1.5 if spec.family == "1D Scalar" else 1.9))
+        mk = "*" if spec.family == "Hybrid" else ("^" if spec.key == "ce" else ("s" if spec.family == "1D Scalar" else ("D" if spec.key == "bw_combo5n" else "o")))
+        ms = 7.2 if spec.family == "Hybrid" else (5.2 if spec.key in ("ce", "bw_combo5n") else (3.5 if spec.family == "1D Scalar" else 4.2))
+        zord = 6 if spec.family == "Hybrid" else (5 if spec.key in ("ce", "bw_combo5n") else (2 if spec.family == "1D Scalar" else 3))
+        ax.plot(
+            n_arr, vals, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+            label=f"{spec.short} ({vals[-1]:.1f}%)",
+        )
+    ax.set_xscale("log")
+    ax.set_xticks(SAMPLES_PER_CLASS)
+    ax.set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
+    ax.set_xlabel("Training Samples per Class $n$ (log scale; $N_{\\mathrm{train}} = 100n$)")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontsize=11.0, fontweight="bold")
+    ax.legend(fontsize=6.6, ncol=2, loc="upper left", framealpha=0.92)
+    ax.grid(alpha=0.3, which="both")
+
+plt.suptitle("CIFAR-100 Data Scaling Laws (2 → 500 Samples/Class): Cross-Entropy, 12 Pure Geometric & 2 Hybrid Objectives", y=1.02, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+
+# Figure 2B: Head-to-Head vs. Cross-Entropy (Signed Gap, Relative Retention, & Log-Linear Scaling Slope)
+MANIFOLD_KEYS = [s.key for s in METHOD_SPECS if s.family == "Manifold"]
+HYBRID_KEYS = [s.key for s in METHOD_SPECS if s.family == "Hybrid"]
+NON_CE_VIABLE_KEYS = MANIFOLD_KEYS + HYBRID_KEYS
+VIABLE_KEYS = ["ce"] + NON_CE_VIABLE_KEYS
+
+fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.5), gridspec_kw={"width_ratios": [1.05, 1.05, 1.10]})
+
+ce_t1_arr = np.array([ABLATION_RESULTS["ce"][n]["test_top1"] for n in SAMPLES_PER_CLASS])
+
+# Panel 0: Signed Gap vs CE (pp)
+axes[0].axhline(0.0, color="#1f77b4", ls="--", lw=1.8, label="Cross-Entropy (0.0 pp)")
+for key in NON_CE_VIABLE_KEYS:
+    spec = METHOD_BY_KEY[key]
+    vals = np.array([ABLATION_RESULTS[key][n]["test_top1"] for n in SAMPLES_PER_CLASS])
+    diff = vals - ce_t1_arr
+    lw = 2.6 if spec.family == "Hybrid" else (2.4 if key == "bw_combo5n" else 1.8)
+    mk = "*" if spec.family == "Hybrid" else ("D" if key == "bw_combo5n" else "o")
+    ms = 7.0 if spec.family == "Hybrid" else 4.5
+    zord = 6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3)
+    axes[0].plot(n_arr, diff, color=spec.color, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({diff[-1]:+.1f})")
+axes[0].set_xscale("log")
+axes[0].set_xticks(SAMPLES_PER_CLASS)
+axes[0].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
+axes[0].set_xlabel("Training Samples per Class $n$ (log scale)")
+axes[0].set_ylabel(r"$\mathrm{Acc}(n) - \mathrm{Acc}_{\mathrm{CE}}(n)$ (pp)")
+axes[0].set_title("Signed Top-1 Gap vs. Cross-Entropy")
+axes[0].legend(fontsize=7.0, ncol=2, loc="lower left", framealpha=0.92)
+axes[0].grid(alpha=0.3, which="both")
+
+# Panel 1: Relative Accuracy Retention (% of CE)
+axes[1].axhline(100.0, color="#1f77b4", ls="--", lw=1.8, label="Cross-Entropy (100%)")
+for key in NON_CE_VIABLE_KEYS:
+    spec = METHOD_BY_KEY[key]
+    vals = np.array([ABLATION_RESULTS[key][n]["test_top1"] for n in SAMPLES_PER_CLASS])
+    ratio = 100.0 * vals / np.maximum(ce_t1_arr, 1e-6)
+    lw = 2.6 if spec.family == "Hybrid" else (2.4 if key == "bw_combo5n" else 1.8)
+    mk = "*" if spec.family == "Hybrid" else ("D" if key == "bw_combo5n" else "o")
+    ms = 7.0 if spec.family == "Hybrid" else 4.5
+    zord = 6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3)
+    axes[1].plot(n_arr, ratio, color=spec.color, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({ratio[-1]:.1f}%)")
+axes[1].set_xscale("log")
+axes[1].set_xticks(SAMPLES_PER_CLASS)
+axes[1].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
+axes[1].set_xlabel("Training Samples per Class $n$ (log scale)")
+axes[1].set_ylabel(r"Relative Accuracy ($100 \times \mathrm{Acc} / \mathrm{Acc}_{\mathrm{CE}}$, %)")
+axes[1].set_title("Relative Accuracy Retention vs. Cross-Entropy")
+axes[1].legend(fontsize=7.0, ncol=2, loc="lower right", framealpha=0.92)
+axes[1].grid(alpha=0.3, which="both")
+
+# Panel 2: Empirical Log-Linear Scaling Slope (pp gained per 2x training data, fitted over n = 10..500)
+fit_ns = [n for n in SAMPLES_PER_CLASS if n >= 10]
+x_log2 = np.log2(np.array(fit_ns, dtype=np.float64))
+slopes = []
+for key in VIABLE_KEYS:
+    y_fit = np.array([ABLATION_RESULTS[key][n]["test_top1"] for n in fit_ns], dtype=np.float64)
+    slope_pp, intercept = np.polyfit(x_log2, y_fit, 1)
+    r2 = 1.0 - np.sum((y_fit - (slope_pp * x_log2 + intercept)) ** 2) / max(np.sum((y_fit - y_fit.mean()) ** 2), 1e-12)
+    slopes.append((slope_pp, r2, key))
+
+slopes.sort(key=lambda item: item[0], reverse=True)
+y_pos = np.arange(len(slopes))
+axes[2].barh(
+    y_pos,
+    [s[0] for s in slopes],
+    color=[METHOD_BY_KEY[s[2]].color for s in slopes],
+    edgecolor="k", lw=0.7, alpha=0.88,
+)
+axes[2].set_yticks(y_pos)
+axes[2].set_yticklabels([METHOD_BY_KEY[s[2]].short for s in slopes], fontsize=8.5)
+axes[2].invert_yaxis()
+max_sl = max(s[0] for s in slopes)
+for idx_s, (sl, r2, _) in enumerate(slopes):
+    axes[2].text(sl + max_sl * 0.02, idx_s, f"+{sl:.2f} pp/2×  ($R^2$={r2:.3f})", va="center", fontsize=7.8, fontweight="bold")
+axes[2].set_xlim(0.0, max_sl * 1.40)
+axes[2].set_xlabel("Top-1 Gain per Doubling of Training Data (pp / 2×, $n \\in [10, 500]$)")
+axes[2].set_title("Empirical Data-Scaling Elasticity (Log-Linear Slope)")
+axes[2].grid(axis="x", alpha=0.3)
+
+plt.suptitle("Head-to-Head Scaling Efficiency: Pure Geometric Manifolds & Hybrid CE+Geometric vs. Cross-Entropy", y=1.03, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Generalization Gap Collapse, Overfitting Dynamics & Selective Margin Calibration (`AUROC`)
+
+### What This Analysis Reveals
+In Notebook 12, at $n = 100$ (`10,000` images), wide Bures–Wasserstein heads (`d_L = 192`) achieved far higher training accuracy than Cross-Entropy (`~51%` vs. `~37%`), indicating strong memorization capacity paired with a large train–test gap (`~27 pp`). Tracking **all 8 data regimes** lets us directly separate **memorization** from **generalization**:
+1. **Left (`Generalization Gap vs. n`)**: Shows how rapidly `Train Top-1 - Test Top-1` shrinks as training data scales from `2/class` (severe memorization) to `500/class` (`50,000` images), and whether `BW Combo 5N` maintains its generalization advantage over unregularized `BW (192)` across every data regime.
+2. **Middle (`Train–Test Phase Trajectory`)**: Plots each method's trajectory from `n = 2` (open circle) to `n = 500` (filled star) relative to the ideal zero-gap diagonal (`Train = Test`).
+3. **Right (`Selective-Prediction Margin AUROC`)**: Measures how cleanly each model's Top-1 minus Top-2 score gap separates **correctly classified** from **misclassified** test images across `n = 2 → 500` (`0.50` = uncalibrated, `1.00` = perfect error detection).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.4))
+
+# Panel 0: Train-Test Generalization Gap vs n/class
+for key in VIABLE_KEYS:
+    spec = METHOD_BY_KEY[key]
+    gaps = [ABLATION_RESULTS[key][n]["gen_gap"] for n in SAMPLES_PER_CLASS]
+    ls = "--" if key == "ce" else "-"
+    lw = 2.6 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.8
+    mk = "*" if spec.family == "Hybrid" else ("^" if key == "ce" else ("D" if key == "bw_combo5n" else "o"))
+    ms = 6.8 if spec.family == "Hybrid" else 4.5
+    zord = 6 if spec.family == "Hybrid" else (5 if key in ("ce", "bw_combo5n") else 3)
+    axes[0].plot(n_arr, gaps, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({gaps[-1]:+.1f})")
+axes[0].axhline(0.0, color="#666666", ls=":", lw=1.0)
+axes[0].set_xscale("log")
+axes[0].set_xticks(SAMPLES_PER_CLASS)
+axes[0].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
+axes[0].set_xlabel("Training Samples per Class $n$ (log scale)")
+axes[0].set_ylabel("Generalization Gap: Train Top-1 − Test Top-1 (pp)")
+axes[0].set_title("Overfitting Collapse Across Data Regimes")
+axes[0].legend(fontsize=6.9, ncol=2, loc="upper right", framealpha=0.92)
+axes[0].grid(alpha=0.3, which="both")
+
+# Panel 1: Phase-space trajectory (Train Top-1 vs Test Top-1 from n=2 to n=500)
+max_tr_all = max(ABLATION_RESULTS[k][n]["train_top1"] for k in VIABLE_KEYS for n in SAMPLES_PER_CLASS)
+max_te_all = max(ABLATION_RESULTS[k][n]["test_top1"] for k in VIABLE_KEYS for n in SAMPLES_PER_CLASS)
+diag_lim = max(max_te_all + 5.0, 50.0)
+axes[1].plot([0, diag_lim], [0, diag_lim], color="#888888", ls=":", lw=1.3, label="Zero Gap (Train = Test)")
+for key in VIABLE_KEYS:
+    spec = METHOD_BY_KEY[key]
+    tr_v = [ABLATION_RESULTS[key][n]["train_top1"] for n in SAMPLES_PER_CLASS]
+    te_v = [ABLATION_RESULTS[key][n]["test_top1"] for n in SAMPLES_PER_CLASS]
+    ls = "--" if key == "ce" else "-"
+    lw = 2.5 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.7
+    axes[1].plot(tr_v, te_v, color=spec.color, ls=ls, lw=lw, alpha=0.88, label=spec.short)
+    axes[1].scatter(tr_v[0], te_v[0], s=42, facecolors="white", edgecolors=spec.color, lw=1.5, zorder=4)
+    axes[1].scatter(tr_v[-1], te_v[-1], s=115, marker="*", color=spec.color, edgecolors="k", lw=0.6, zorder=5)
+axes[1].set_xlim(0.0, min(105.0, max_tr_all + 4.0))
+axes[1].set_ylim(0.0, max_te_all + 6.0)
+axes[1].set_xlabel("Train Top-1 Accuracy (%)   [○ = $n=2$, ★ = $n=500$]")
+axes[1].set_ylabel("Held-Out Test Top-1 Accuracy (%)")
+axes[1].set_title("Train–Test Phase Trajectory ($n = 2 \\to 500$)")
+axes[1].legend(fontsize=6.9, ncol=2, loc="upper right", framealpha=0.92)
+axes[1].grid(alpha=0.3)
+
+# Panel 2: Selective-Prediction Margin AUROC vs n/class
+axes[2].axhline(0.50, color="#888888", ls=":", lw=1.1, label="Random (0.50)")
+for key in VIABLE_KEYS:
+    spec = METHOD_BY_KEY[key]
+    aucs = [ABLATION_RESULTS[key][n]["margin_auroc"] for n in SAMPLES_PER_CLASS]
+    ls = "--" if key == "ce" else "-"
+    lw = 2.6 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.8
+    mk = "*" if spec.family == "Hybrid" else ("^" if key == "ce" else ("D" if key == "bw_combo5n" else "o"))
+    ms = 6.8 if spec.family == "Hybrid" else 4.5
+    zord = 6 if spec.family == "Hybrid" else (5 if key in ("ce", "bw_combo5n") else 3)
+    axes[2].plot(n_arr, aucs, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({aucs[-1]:.3f})")
+axes[2].set_xscale("log")
+axes[2].set_xticks(SAMPLES_PER_CLASS)
+axes[2].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
+axes[2].set_ylim(0.45, 0.92)
+axes[2].set_xlabel("Training Samples per Class $n$ (log scale)")
+axes[2].set_ylabel("Margin AUROC (Correct vs. Incorrect Separation)")
+axes[2].set_title("Geometric Confidence Calibration vs. Data Scale")
+axes[2].legend(fontsize=6.9, ncol=2, loc="lower right", framealpha=0.92)
+axes[2].grid(alpha=0.3, which="both")
+
+plt.suptitle("Generalization Gap Collapse & Selective Margin Calibration Across Data Regimes ($n = 2 \\to 500$)", y=1.03, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 4. Complete $15 \times 8$ Accuracy Matrix, Landmark Learning Curves & Full-Data 20-Superclass Breakdown
+
+### What These Diagnostics Show
+1. **Figure 4A ($15 \times 8$ Master Accuracy Heatmap)**: One-glance complete summary of Test Top-1 accuracy across all 15 objectives and all 8 dataset sizes (`2` to `500` images/class), clearly separating Cross-Entropy, the 4 saturated 1D scalar band losses, the 8 pure High-DOF geometric manifolds, and the 2 Hybrid CE+Geometric auxiliary legs.
+2. **Figure 4B (Landmark Optimization Curves)**: Compares mid-training Test Top-1 convergence vs. optimizer step across three regimes—**Few-Shot (`n = 2`, 200 images)**, **NB 11/12 Reference (`n = 100`, 10,000 images)**, and **Full CIFAR-100 (`n = 500`, 50,000 images)**—verifying clean convergence in every regime.
+3. **Figure 4C (Full-Data `n = 500` 20-Superclass Breakdown & `100 → 500` Gain)**: Reveals which semantic superclasses gain the most when scaling $5\times$ from `10,000` to `50,000` training images across Cross-Entropy, all 8 Pure Geometric Manifolds, and both Hybrid CE+Geometric legs.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# Figure 4A: Complete 15 x 8 Test Top-1 Accuracy Heatmap
+mat_t1 = np.array(
+    [[ABLATION_RESULTS[spec.key][n]["test_top1"] for n in SAMPLES_PER_CLASS] for spec in METHOD_SPECS],
+    dtype=np.float64,
+)
+
+fig, ax = plt.subplots(1, 1, figsize=(14.0, 7.0))
+vmax_m = max(float(mat_t1.max()), 40.0)
+im = ax.imshow(mat_t1, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_m)
+ax.set_xticks(range(len(SAMPLES_PER_CLASS)))
+ax.set_xticklabels([f"n={n}\n({100*n:,})" for n in SAMPLES_PER_CLASS], fontsize=8.8)
+ax.set_yticks(range(len(METHOD_SPECS)))
+ax.set_yticklabels([f"{s.label} [{s.stencil}]" for s in METHOD_SPECS], fontsize=8.8)
+ax.axhline(0.5, color="white", lw=2.4)
+ax.axhline(4.5, color="white", lw=2.4)
+ax.axhline(12.5, color="white", lw=2.4)
+for r_i in range(len(METHOD_SPECS)):
+    for c_i in range(len(SAMPLES_PER_CLASS)):
+        v = mat_t1[r_i, c_i]
+        ax.text(
+            c_i, r_i, f"{v:.1f}%", ha="center", va="center", fontsize=8.2,
+            fontweight="bold" if r_i in (0, 7, 13, 14) else "normal",
+            color="white" if v > 0.56 * vmax_m else "black",
+        )
+ax.set_title("Master CIFAR-100 Held-Out Test Top-1 Accuracy (%) Across All 15 Objectives & 8 Data Regimes", fontsize=12.0, fontweight="bold")
+plt.colorbar(im, ax=ax, fraction=0.028, pad=0.02, label="Held-Out Test Top-1 Accuracy (%)")
+plt.tight_layout()
+plt.show()
+
+# Figure 4B: Landmark Learning Dynamics (Test Top-1 vs Optimizer Step at n = 2, 100, 500)
+fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.1))
+landmarks = [
+    (2,   "Few-Shot Regime: n = 2 / class (200 imgs, 600 steps)"),
+    (100, "NB 11/12 Reference: n = 100 / class (10k imgs, 1,200 steps)"),
+    (500, "Full CIFAR-100: n = 500 / class (50k imgs, 5,880 steps)"),
+]
+for ax, (n_lm, title_lm) in zip(axes, landmarks):
+    for key in VIABLE_KEYS:
+        spec = METHOD_BY_KEY[key]
+        r = ABLATION_RESULTS[key][n_lm]
+        ls = "--" if key == "ce" else "-"
+        lw = 2.6 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.7
+        mk = "*" if spec.family == "Hybrid" else ("^" if key == "ce" else ("D" if key == "bw_combo5n" else "o"))
+        ms = 6.6 if spec.family == "Hybrid" else 4.2
+        zord = 6 if spec.family == "Hybrid" else (5 if key in ("ce", "bw_combo5n") else 3)
+        ax.plot(
+            r["curve_steps"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+            label=f"{spec.short} ({r['test_top1']:.1f}%)",
+        )
+    ax.set_xlabel("Optimizer Step")
+    ax.set_ylabel("Validation/Test Top-1 Accuracy (%)")
+    ax.set_title(title_lm, fontsize=10.2, fontweight="bold")
+    ax.legend(fontsize=6.7, ncol=2, loc="lower right", framealpha=0.92)
+    ax.grid(alpha=0.3)
+    if n_lm == 2:
+        ax.set_ylim(0.0, max(ABLATION_RESULTS[k][2]["test_top1"] for k in VIABLE_KEYS) + 1.2)
+
+plt.suptitle("Mid-Training Convergence Dynamics Across Few-Shot, Medium, and Full CIFAR-100 Regimes", y=1.03, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+# Figure 4C: Full-Data (n=500) 20-Superclass Accuracy & 5x Data Scaling Gain (n=500 minus n=100)
+sup_500 = np.column_stack([ABLATION_RESULTS[k][500]["superclass_accs"] for k in VIABLE_KEYS])
+sup_100 = np.column_stack([ABLATION_RESULTS[k][100]["superclass_accs"] for k in VIABLE_KEYS])
+sup_gain = sup_500 - sup_100
+
+fig, axes = plt.subplots(1, 2, figsize=(21.0, 6.8), sharey=True)
+
+vmax_s = max(float(sup_500.max()), 55.0)
+im0 = axes[0].imshow(sup_500, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_s)
+axes[0].set_xticks(range(len(VIABLE_KEYS)))
+axes[0].set_xticklabels([METHOD_BY_KEY[k].short for k in VIABLE_KEYS], rotation=26, ha="right", fontsize=8.5)
+axes[0].set_yticks(range(20))
+axes[0].set_yticklabels(COARSE_NAMES, fontsize=8.5)
+axes[0].axvline(0.5, color="white", lw=2.2)
+axes[0].axvline(len(MANIFOLD_KEYS) + 0.5, color="white", lw=2.2)
+axes[0].set_title("Full CIFAR-100 (n = 500/class): 20-Superclass Accuracy (%)", fontsize=11.0, fontweight="bold")
+for r_i in range(20):
+    for c_i in range(len(VIABLE_KEYS)):
+        v = sup_500[r_i, c_i]
+        axes[0].text(c_i, r_i, f"{v:.1f}", ha="center", va="center", fontsize=7.2, color="white" if v > 0.58 * vmax_s else "black")
+plt.colorbar(im0, ax=axes[0], fraction=0.036, pad=0.02, label="Superclass Accuracy (%)")
+
+vmax_g = max(float(np.abs(sup_gain).max()), 15.0)
+im1 = axes[1].imshow(sup_gain, aspect="auto", cmap="RdYlGn", vmin=-vmax_g * 0.25, vmax=vmax_g)
+axes[1].set_xticks(range(len(VIABLE_KEYS)))
+axes[1].set_xticklabels([METHOD_BY_KEY[k].short for k in VIABLE_KEYS], rotation=26, ha="right", fontsize=8.5)
+axes[1].axvline(0.5, color="white", lw=2.2)
+axes[1].axvline(len(MANIFOLD_KEYS) + 0.5, color="white", lw=2.2)
+axes[1].set_title("5× Data Gain (n = 500 minus n = 100): Superclass Δ (pp)", fontsize=11.0, fontweight="bold")
+for r_i in range(20):
+    for c_i in range(len(VIABLE_KEYS)):
+        v = sup_gain[r_i, c_i]
+        axes[1].text(c_i, r_i, f"{v:+.1f}", ha="center", va="center", fontsize=7.2, color="white" if v > 0.72 * vmax_g else "black")
+plt.colorbar(im1, ax=axes[1], fraction=0.036, pad=0.02, label="Accuracy Gain (pp)")
+
+plt.suptitle("Semantic 20-Superclass Performance at Full CIFAR-100 & Gains from 5× Data Scaling", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+# Regime-by-Regime Winner & Sample-Efficiency Synthesis Table (CE vs Best Pure Geom vs Best Hybrid)
+print("\n=== REGIME-BY-REGIME SUMMARY: Cross-Entropy vs. Best Pure Geometric vs. Best Hybrid CE+Geometric ===")
+print(
+    f"{'n/cls':>5} | {'N_train':>7} | {'CE Top-1':>8} | {'Best Pure Geom':>14} | {'Pure Δ':>7} | "
+    f"{'Best Hybrid':>11} | {'Hybrid Objective':<16} | {'Hyb Δ':>7} | {'1D Max':>6}"
+)
+print("-" * 108)
+scalar_keys = [s.key for s in METHOD_SPECS if s.family == "1D Scalar"]
+for n_pc in SAMPLES_PER_CLASS:
+    ce_v = ABLATION_RESULTS["ce"][n_pc]["test_top1"]
+    best_g_key = max(MANIFOLD_KEYS, key=lambda k: ABLATION_RESULTS[k][n_pc]["test_top1"])
+    best_g_v = ABLATION_RESULTS[best_g_key][n_pc]["test_top1"]
+    best_h_key = max(HYBRID_KEYS, key=lambda k: ABLATION_RESULTS[k][n_pc]["test_top1"])
+    best_h_v = ABLATION_RESULTS[best_h_key][n_pc]["test_top1"]
+    best_1d_v = max(ABLATION_RESULTS[k][n_pc]["test_top1"] for k in scalar_keys)
+    print(
+        f"{n_pc:5d} | {100*n_pc:7d} | {ce_v:7.2f}% | {best_g_v:13.2f}% | {best_g_v - ce_v:+6.2f}% | "
+        f"{best_h_v:10.2f}% | {METHOD_BY_KEY[best_h_key].short:<16} | {best_h_v - ce_v:+6.2f}% | {best_1d_v:5.2f}%"
+    )
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "13 - data ablation.ipynb", cells)
+
+
 if __name__ == "__main__":
     build_notebook_01()
     build_notebook_02()
@@ -8866,3 +9488,4 @@ if __name__ == "__main__":
     build_notebook_10()
     build_notebook_11()
     build_notebook_12()
+    build_notebook_13()
