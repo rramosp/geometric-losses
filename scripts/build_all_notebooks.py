@@ -9475,6 +9475,430 @@ for n_pc in SAMPLES_PER_CLASS:
     build_and_execute_notebook(ROOT / "notebooks" / "13 - data ablation.ipynb", cells)
 
 
+def build_notebook_14() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 14: Continual Learning on Split CIFAR-100 — Geometric Prototype Decoupling, Parameter-Manifold Projection & Tangent-Bundle Distillation
+
+## Research Question
+Can differential-geometric losses and parameter–data manifold duality reduce **catastrophic forgetting** relative to Cross-Entropy and classical continual-learning defenses on **Split CIFAR-100**?
+
+We evaluate **5 sequential tasks $\times$ 20 disjoint classes/task = 100 fine classes** using the **entire official CIFAR-100 dataset** (`10,000` training images per task = `50,000` total; `2,000` held-out test images per task = `10,000` total) on the identical smooth, batch-independent **`SimpleCifarCNN(channels=(24, 48, 96), GroupNorm + GELU)`** backbone (zero BatchNorm running-stat drift).
+
+After every task $t \in \{1, \dots, 5\}$, we measure:
+- **CIL (Class-Incremental Learning)**: task-agnostic classification across all $20t$ seen classes (no task ID at test time).
+- **TIL (Task-Incremental Learning)**: oracle task-ID 20-way classification within each task $\tau \le t$.
+- **Average Incremental Accuracy**, **Backward Transfer (`BWT`)**, **Plasticity vs. Stability**, **100-Class Selective Margin AUROC**, and **Mechanistic Task-1 Backbone Feature Cosine & Riemannian Pullback-Metric Drift** $d_{\mathrm{BW}}(g_{\mathrm{feat},t}(x), g_{\mathrm{feat},1}(x))$.
+
+### All 13 Experimental Arms Across Three Scientific Hypotheses
+| Group | # | Arm | Key | Stencil (Train / Infer) | Mechanism Tested |
+|---|---:|---|---|---:|---|
+| **A: Replay-Free** | 1 | CE Global Softmax | `ce_global` | `1N / 1N` | Partition-coupled softmax over all seen classes |
+| **A: Replay-Free** | 2 | CE Task-Masked Softmax | `ce_masked` | `1N / 1N` | Softmax restricted to current task's 20 classes |
+| **A: Replay-Free** | 3 | Fixed Simplex-ETF Cosine CE | `etf_ce_masked` | `1N / 1N` | Fixed 0th-order equiangular unit prototypes on $S^{95}$ |
+| **A: Replay-Free** | 4 | Pure BW-192 (Fixed 99-Simplex) | `bw192_local` | `3N / 3N` | Pre-allocated 96-fiber SPD simplex + task-local Voronoi/anchor |
+| **A: Replay-Free** | 5 | Pure Grassmannian $\mathrm{Gr}(2,200)$ | `grass_local` | `3N / 3N` | Pre-allocated mutually orthogonal 2-planes + task-local loss |
+| **B: Param-Manifold** | 6 | Masked CE + Classical EWC | `ce_ewc` | `1N / 1N` | Diagonal 0th-order Fisher consolidation ($\lambda = 400$) |
+| **B: Param-Manifold** | 7 | Masked CE + Exact-Step OGD | `ce_ogd` | `1N / 1N` | Exact AdamW step projection orthogonal to prior logit gradients |
+| **B: Param-Manifold** | 8 | BW-192 + Geom-EWC & Metric-OGD | `bw192_geom_ewc_ogd` | `3N / 3N` | Riemannian parameter-FIM EWC + BW metric-sensitivity OGD |
+| **B: Param-Manifold** | 9 | Hybrid CE+Gauss/Belt + Geom-CL | `hybrid_gb_geom_ogd` | `3N / 1N` | Hybrid CE + Grassmann/Beltrami + geometric EWC & OGD |
+| **C: Tiny Replay (1%)** | 10 | CE + Experience Replay (`5/cls`) | `ce_er` | `1N / 1N` | Standard ER (`5` exemplars/class = `1%` of CIFAR-100) |
+| **C: Tiny Replay (1%)** | 11 | CE + DER++ Logit KD (`5/cls`) | `ce_derpp` | `1N / 1N` | ER + 0th-order dark-experience logit distillation (Buzzega et al.) |
+| **C: Tiny Replay (1%)** | 12 | Hybrid CE+BW/Flat + Pullback-Metric KD | `hybrid_bw_metric_kd` | `5N / 1N` | ER + Logit KD + **Bures–Wasserstein pullback-metric distillation** |
+| **C: Tiny Replay (1%)** | 13 | Hybrid CE+Gauss/Belt + Tangent-Plane KD | `hybrid_gb_tangent_kd` | `3N / 1N` | ER + Logit KD + **Grassmannian tangent-plane & Beltrami distillation** |
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import torch
+import matplotlib.pyplot as plt
+
+from diffgeom.continual import (
+    CL_METHOD_BY_KEY,
+    CL_METHOD_SPECS,
+    CL_EPOCHS_PER_TASK_DEFAULT,
+    CL_EWC_LAMBDA_DEFAULT,
+    CL_EXEMPLARS_PER_CLASS_DEFAULT,
+    CL_N_TASKS_DEFAULT,
+    build_split_cifar100_tasks,
+    run_split_cifar100_continual,
+)
+from diffgeom.geometry import get_cifar100_dataset
+
+N_TASKS = CL_N_TASKS_DEFAULT
+EPOCHS_PER_TASK = CL_EPOCHS_PER_TASK_DEFAULT
+EXEMPLARS_PER_CLASS = CL_EXEMPLARS_PER_CLASS_DEFAULT
+EWC_LAMBDA = CL_EWC_LAMBDA_DEFAULT
+CNN_CHANNELS = (24, 48, 96)
+SEED = 7
+TASK_SEED = 42
+
+X_tr_all, y_tr_all, X_te_all, y_te_all, meta = get_cifar100_dataset(
+    n_train=None, n_test=None, seed=TASK_SEED, dtype=torch.float32, return_meta=True
+)
+class_order, _ = build_split_cifar100_tasks(n_classes=100, n_tasks=N_TASKS, seed=TASK_SEED)
+FINE_NAMES = meta["fine_names"]
+
+print(
+    f"Split CIFAR-100 Benchmark: {N_TASKS} tasks x 20 classes/task | "
+    f"Train={len(y_tr_all):,} (10,000/task), Test={len(y_te_all):,} (2,000/task) | "
+    f"Epochs/task={EPOCHS_PER_TASK}, Replay={EXEMPLARS_PER_CLASS}/class (1.0%), EWC λ={EWC_LAMBDA:g}\n"
+)
+for t_i in range(N_TASKS):
+    sample_names = [FINE_NAMES[c] for c in class_order[20 * t_i : 20 * t_i + 5]]
+    print(f"  Task {t_i + 1}: 20 classes (e.g. {', '.join(sample_names)}, ...)")
+
+t0 = time.perf_counter()
+CL_RESULTS = run_split_cifar100_continual(
+    n_tasks=N_TASKS,
+    epochs_per_task=EPOCHS_PER_TASK,
+    batch_size=256,
+    replay_batch_size=128,
+    exemplars_per_class=EXEMPLARS_PER_CLASS,
+    ewc_lambda=EWC_LAMBDA,
+    channels=CNN_CHANNELS,
+    seed=SEED,
+    task_seed=TASK_SEED,
+    parallel=True,
+    use_cache=True,
+    verbose=True,
+)
+print(f"\nLoaded/completed all {len(CL_RESULTS)} continual-learning arms in {time.perf_counter() - t0:.2f}s.")
+
+# Master Table 1: Complete CIL & TIL Metrics + Calibration + Task-1 Manifold Drift
+print("\n=== TABLE 1: Split CIFAR-100 Continual Learning Master Summary (After All 5 Tasks, 10,000 Test Images) ===")
+print(
+    f"{'Arm':<42} | {'CIL@5':>6} | {'CIL Avg':>7} | {'CIL BWT':>7} || "
+    f"{'TIL@5':>6} | {'TIL Avg':>7} | {'TIL BWT':>7} || {'AUROC':>5} | {'T1 Cos':>6} | {'T1 d_BW':>7}"
+)
+print("-" * 134)
+prev_grp = None
+for spec in CL_METHOD_SPECS:
+    if prev_grp is not None and spec.group != prev_grp:
+        print("-" * 134)
+    prev_grp = spec.group
+    r = CL_RESULTS[spec.key]
+    cs, ts = r["cil_summary"], r["til_summary"]
+    print(
+        f"{spec.label:<42} | {cs['final_avg']:5.2f}% | {cs['avg_incremental']:6.2f}% | {cs['bwt']:+6.2f} || "
+        f"{ts['final_avg']:5.2f}% | {ts['avg_incremental']:6.2f}% | {ts['bwt']:+6.2f} || "
+        f"{r['final_auroc']:5.3f} | {r['t1_feat_cos_curve'][-1]:6.3f} | {r['t1_metric_drift_curve'][-1]:7.4f}"
+    )
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 1. Sequential Learning Curves (`Task 1 → Task 5`) & Final Accuracy Leaderboard
+
+### How to Read Figure 1
+- **Left (`Class-Incremental [CIL]`)**: Task-agnostic average accuracy across all $20t$ classes seen so far (`20 → 40 → 60 → 80 → 100` classes). Shows the severe collapse of replay-free methods vs. the recovery achieved by tiny-buffer (`1%`) replay and geometric tangent-bundle distillation.
+- **Middle (`Task-Incremental [TIL]`)**: Oracle task-ID 20-way accuracy across all tasks seen so far. Isolates **backbone representation forgetting** from classifier head bias.
+- **Right (`Final After-Task-5 Leaderboard`)**: Paired comparison of final CIL and TIL accuracy grouped cleanly by hypothesis (A: Replay-Free, B: Parameter-Manifold Consolidation/OGD, C: Tiny Replay 1%).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+tasks_x = np.arange(1, N_TASKS + 1)
+fig, axes = plt.subplots(1, 3, figsize=(21.0, 6.2), gridspec_kw={"width_ratios": [1.05, 1.05, 1.25]})
+
+def _style_for(spec):
+    if spec.group.startswith("A:"):
+        ls = "--" if spec.key.startswith("ce_") or spec.key.startswith("etf_") else ":"
+        lw = 1.9
+        mk = "s"
+        ms = 4.6
+        zord = 3
+    elif spec.group.startswith("B:"):
+        ls = "-." if spec.key.startswith("ce_") else "-"
+        lw = 2.1
+        mk = "D"
+        ms = 4.8
+        zord = 4
+    else:
+        ls = "--" if spec.key.startswith("ce_") else "-"
+        lw = 2.8 if spec.key.startswith("hybrid_") else 2.2
+        mk = "*" if spec.key.startswith("hybrid_") else "^"
+        ms = 7.4 if spec.key.startswith("hybrid_") else 5.2
+        zord = 6 if spec.key.startswith("hybrid_") else 5
+    return ls, lw, mk, ms, zord
+
+# Panel 0: CIL Average Accuracy vs Task
+for spec in CL_METHOD_SPECS:
+    r = CL_RESULTS[spec.key]
+    ls, lw, mk, ms, zord = _style_for(spec)
+    axes[0].plot(
+        tasks_x, r["cil_avg_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        label=f"{spec.short} ({r['cil_avg_curve'][-1]:.1f}%)",
+    )
+axes[0].set_xticks(tasks_x)
+axes[0].set_xticklabels([f"T{t}\n({20*t} cls)" for t in tasks_x], fontsize=8.5)
+axes[0].set_xlabel("Sequential Task Completed")
+axes[0].set_ylabel("Class-Incremental Accuracy (CIL, %)")
+axes[0].set_title("Class-Incremental (Task-Agnostic) Trajectory", fontsize=11.0, fontweight="bold")
+axes[0].legend(fontsize=6.8, ncol=2, loc="upper right", framealpha=0.92)
+axes[0].grid(alpha=0.3)
+
+# Panel 1: TIL Average Accuracy vs Task
+for spec in CL_METHOD_SPECS:
+    r = CL_RESULTS[spec.key]
+    ls, lw, mk, ms, zord = _style_for(spec)
+    axes[1].plot(
+        tasks_x, r["til_avg_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        label=f"{spec.short} ({r['til_avg_curve'][-1]:.1f}%)",
+    )
+axes[1].set_xticks(tasks_x)
+axes[1].set_xticklabels([f"T{t}\n({20*t} cls)" for t in tasks_x], fontsize=8.5)
+axes[1].set_xlabel("Sequential Task Completed")
+axes[1].set_ylabel("Task-Incremental Accuracy (TIL, %)")
+axes[1].set_title("Task-Incremental (Oracle Task-ID) Trajectory", fontsize=11.0, fontweight="bold")
+axes[1].legend(fontsize=6.8, ncol=2, loc="lower left", framealpha=0.92)
+axes[1].grid(alpha=0.3)
+
+# Panel 2: Final After-Task-5 Paired Leaderboard (TIL background bar + CIL foreground bar)
+y_pos = np.arange(len(CL_METHOD_SPECS))
+til_vals = [CL_RESULTS[s.key]["til_summary"]["final_avg"] for s in CL_METHOD_SPECS]
+cil_vals = [CL_RESULTS[s.key]["cil_summary"]["final_avg"] for s in CL_METHOD_SPECS]
+colors = [s.color for s in CL_METHOD_SPECS]
+
+axes[2].barh(y_pos, til_vals, color=colors, alpha=0.30, edgecolor=colors, lw=1.1, height=0.72, label="TIL (Oracle Task-ID)")
+axes[2].barh(y_pos, cil_vals, color=colors, alpha=0.92, edgecolor="k", lw=0.6, height=0.46, label="CIL (Task-Agnostic)")
+axes[2].axhline(4.5, color="#555555", ls="--", lw=1.0, alpha=0.7)
+axes[2].axhline(8.5, color="#555555", ls="--", lw=1.0, alpha=0.7)
+axes[2].set_yticks(y_pos)
+axes[2].set_yticklabels([s.short for s in CL_METHOD_SPECS], fontsize=8.5)
+axes[2].invert_yaxis()
+max_v = max(til_vals)
+for idx_m, (cv, tv) in enumerate(zip(cil_vals, til_vals)):
+    axes[2].text(tv + max_v * 0.015, idx_m, f"CIL {cv:.1f}% | TIL {tv:.1f}%", va="center", fontsize=7.6, fontweight="bold" if idx_m >= 10 else "normal")
+axes[2].set_xlim(0.0, max_v * 1.56)
+axes[2].set_xlabel("Final Accuracy After Task 5 (%)")
+axes[2].set_title("Final Accuracy Leaderboard (Groups A / B / C)", fontsize=11.0, fontweight="bold")
+axes[2].legend(fontsize=7.8, loc="upper right", framealpha=0.92)
+axes[2].grid(axis="x", alpha=0.3)
+
+plt.suptitle("Split CIFAR-100 Continual Learning (5 Tasks × 20 Classes): CIL & TIL Trajectories", y=1.02, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 2. Stability–Plasticity Pareto Frontier, Backward Transfer & Selective Calibration
+
+### What These Diagnostics Test
+A continual-learning method can trivially achieve zero forgetting by freezing the network (high stability, zero plasticity). Genuine progress must move **up and to the right** on the **Stability–Plasticity frontier**—simultaneously retaining old tasks (`Tasks 1–4`) *and* learning the newest task (`Task 5`) accurately, while preserving calibrated uncertainty (`Margin AUROC`) across all 100 classes.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.6))
+
+# Panel 0: TIL Stability vs Plasticity
+for spec in CL_METHOD_SPECS:
+    ts = CL_RESULTS[spec.key]["til_summary"]
+    _, _, mk, ms, zord = _style_for(spec)
+    axes[0].scatter(
+        ts["final_new_task"], ts["old_retention"], color=spec.color, marker=mk, s=(ms * 2.4) ** 2,
+        edgecolors="k", lw=0.7, zorder=zord, label=spec.short,
+    )
+    axes[0].annotate(
+        spec.short, (ts["final_new_task"], ts["old_retention"]),
+        xytext=(5, 3), textcoords="offset points", fontsize=7.2, color=spec.color, fontweight="bold" if spec.key.startswith("hybrid_") else "normal",
+    )
+axes[0].set_xlabel("Plasticity: Task-5 TIL Accuracy (%)")
+axes[0].set_ylabel("Stability: Mean Tasks 1–4 TIL Retention (%)")
+axes[0].set_title("TIL Stability–Plasticity Frontier", fontsize=11.0, fontweight="bold")
+axes[0].grid(alpha=0.3)
+
+# Panel 1: CIL Stability vs Plasticity
+for spec in CL_METHOD_SPECS:
+    cs = CL_RESULTS[spec.key]["cil_summary"]
+    _, _, mk, ms, zord = _style_for(spec)
+    axes[1].scatter(
+        cs["final_new_task"], cs["old_retention"], color=spec.color, marker=mk, s=(ms * 2.4) ** 2,
+        edgecolors="k", lw=0.7, zorder=zord,
+    )
+    axes[1].annotate(
+        spec.short, (cs["final_new_task"], cs["old_retention"]),
+        xytext=(5, 3), textcoords="offset points", fontsize=7.2, color=spec.color, fontweight="bold" if spec.key.startswith("hybrid_") else "normal",
+    )
+axes[1].set_xlabel("Plasticity: Task-5 CIL Accuracy (%)")
+axes[1].set_ylabel("Stability: Mean Tasks 1–4 CIL Retention (%)")
+axes[1].set_title("CIL Stability–Plasticity Frontier", fontsize=11.0, fontweight="bold")
+axes[1].grid(alpha=0.3)
+
+# Panel 2: Selective Margin AUROC vs Task (Calibration across sequential tasks)
+axes[2].axhline(0.50, color="#888888", ls=":", lw=1.0)
+for spec in CL_METHOD_SPECS:
+    r = CL_RESULTS[spec.key]
+    ls, lw, mk, ms, zord = _style_for(spec)
+    axes[2].plot(
+        tasks_x, r["auroc_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        label=f"{spec.short} ({r['final_auroc']:.3f})",
+    )
+axes[2].set_xticks(tasks_x)
+axes[2].set_xticklabels([f"T{t}" for t in tasks_x], fontsize=8.5)
+axes[2].set_xlabel("Sequential Task Completed")
+axes[2].set_ylabel("All-Seen Margin AUROC")
+axes[2].set_title("Selective Confidence Calibration Across Tasks", fontsize=11.0, fontweight="bold")
+axes[2].legend(fontsize=6.6, ncol=2, loc="lower left", framealpha=0.92)
+axes[2].grid(alpha=0.3)
+
+plt.suptitle("Stability–Plasticity Pareto Frontiers & Multi-Task Margin Calibration", y=1.02, fontsize=13.5)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 3. Mechanistic Manifold Drift: Task-1 Feature Cosine & Backbone Pullback-Metric Drift (`Tasks 1 → 5`)
+
+### Why We Measure Backbone Pullback-Metric Drift Universally
+To verify *mechanistically* why geometric parameter consolidation and tangent-bundle distillation alter forgetting, we probe the **shared 96-dim CNN backbone** (`model.features(x)`) on held-out Task-1 test images after every task $t = 1 \dots 5$:
+1. **Left (`0th-Order Representation Retention`)**: Mean cosine similarity $\mathbb{E}[\cos(h_t(x), h_1(x))]$ between Task-1 backbone embeddings at task $t$ vs. right after Task 1 (`1.0` = zero drift).
+2. **Right (`1st-Order Pullback-Metric Drift`)**: Mean Bures–Wasserstein distance $\mathbb{E}[d_{\mathrm{BW}}(g_{\mathrm{feat},t}(x), g_{\mathrm{feat},1}(x))]$ of the 48-fiber backbone 2D-slice Jacobian metric (`0.0` = exact local tangent geometry preserved).
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+fig, axes = plt.subplots(1, 2, figsize=(17.5, 5.4))
+
+for spec in CL_METHOD_SPECS:
+    r = CL_RESULTS[spec.key]
+    ls, lw, mk, ms, zord = _style_for(spec)
+    axes[0].plot(
+        tasks_x, r["t1_feat_cos_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        label=f"{spec.short} ({r['t1_feat_cos_curve'][-1]:.3f})",
+    )
+    axes[1].plot(
+        tasks_x, r["t1_metric_drift_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        label=f"{spec.short} ({r['t1_metric_drift_curve'][-1]:.3f})",
+    )
+
+axes[0].set_xticks(tasks_x)
+axes[0].set_xticklabels([f"After T{t}" for t in tasks_x], fontsize=8.8)
+axes[0].set_xlabel("Training Stage")
+axes[0].set_ylabel(r"Mean Task-1 Feature Cosine $\mathbb{E}[\cos(h_t(x), h_1(x))]$")
+axes[0].set_title("0th-Order Backbone Feature Retention on Task 1 (Higher = Less Drift)", fontsize=10.8, fontweight="bold")
+axes[0].legend(fontsize=7.0, ncol=2, loc="lower left", framealpha=0.92)
+axes[0].grid(alpha=0.3)
+
+axes[1].set_xticks(tasks_x)
+axes[1].set_xticklabels([f"After T{t}" for t in tasks_x], fontsize=8.8)
+axes[1].set_xlabel("Training Stage")
+axes[1].set_ylabel(r"Mean Task-1 Backbone Metric Drift $\mathbb{E}[d_{\mathrm{BW}}(g_t, g_1)]$")
+axes[1].set_title("1st-Order Riemannian Pullback-Metric Drift on Task 1 (Lower = Less Drift)", fontsize=10.8, fontweight="bold")
+axes[1].legend(fontsize=7.0, ncol=2, loc="upper left", framealpha=0.92)
+axes[1].grid(alpha=0.3)
+
+plt.suptitle("Mechanistic Proof: How Each Method Preserves Task-1 Representations & Local Pullback Geometry", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "markdown",
+            "source": r"""
+## 4. Full $5 \times 5$ Task-Retention Matrices & Hypothesis Verdict Table
+
+Below we inspect the complete lower-triangular **$5 \times 5$ accuracy matrices** $R_{t,\tau}$ (rows = after training Task $t$, columns = accuracy on Task $\tau$) for 8 landmark arms spanning Groups A, B, and C, followed by a direct quantitative verdict on each of our three hypotheses.
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+showcase_keys = [
+    "ce_masked",
+    "bw192_local",
+    "ce_ewc",
+    "hybrid_gb_geom_ogd",
+    "ce_er",
+    "ce_derpp",
+    "hybrid_bw_metric_kd",
+    "hybrid_gb_tangent_kd",
+]
+
+fig, axes = plt.subplots(2, 4, figsize=(19.5, 8.6))
+for idx_s, key in enumerate(showcase_keys):
+    ax = axes[idx_s // 4, idx_s % 4]
+    spec = CL_METHOD_BY_KEY[key]
+    r = CL_RESULTS[key]
+    mat = np.array(r["til_matrix"], dtype=np.float64)
+    mask_upper = np.triu(np.ones_like(mat, dtype=bool), k=1)
+    mat_masked = np.ma.array(mat, mask=mask_upper)
+    cmap = plt.cm.YlGnBu.copy()
+    cmap.set_bad(color="#f4f4f4")
+    im = ax.imshow(mat_masked, vmin=0.0, vmax=60.0, cmap=cmap)
+    ax.set_xticks(range(N_TASKS))
+    ax.set_xticklabels([f"T{t+1}" for t in range(N_TASKS)], fontsize=8.2)
+    ax.set_yticks(range(N_TASKS))
+    ax.set_yticklabels([f"After T{t+1}" for t in range(N_TASKS)], fontsize=8.2)
+    for ri in range(N_TASKS):
+        for ci in range(ri + 1):
+            v = mat[ri, ci]
+            ax.text(ci, ri, f"{v:.1f}", ha="center", va="center", fontsize=8.0, color="white" if v > 34.0 else "black", fontweight="bold" if ri == ci else "normal")
+    ax.set_title(
+        f"{spec.short}\nTIL={r['til_summary']['final_avg']:.1f}% | CIL={r['cil_summary']['final_avg']:.1f}% | BWT={r['til_summary']['bwt']:+.1f}",
+        fontsize=9.2, fontweight="bold",
+    )
+
+plt.suptitle("Full 5 × 5 Task-Incremental Accuracy Matrices R[t, τ] Across Landmark Arms (Diagonal = Plasticity, Lower Triangle = Retention)", y=1.01, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+# Group-by-Group Quantitative Verdict Table
+print("\n=== HYPOTHESIS-BY-HYPOTHESIS QUANTITATIVE VERDICT ===")
+for grp_name, ref_key in [
+    ("A: Replay-Free", "ce_masked"),
+    ("B: Param-Manifold", "ce_ewc"),
+    ("C: Tiny Replay (1%)", "ce_derpp"),
+]:
+    grp_specs = [s for s in CL_METHOD_SPECS if s.group == grp_name]
+    ref = CL_RESULTS[ref_key]
+    print(f"\n[{grp_name}]  (Classical Reference: {CL_METHOD_BY_KEY[ref_key].short})")
+    print(
+        f"  {'Arm':<22} | {'CIL@5':>6} ({'ΔCIL':>6}) | {'TIL@5':>6} ({'ΔTIL':>6}) | "
+        f"{'TIL Old':>7} | {'TIL New':>7} | {'AUROC':>5} | {'T1 d_BW':>7}"
+    )
+    print("  " + "-" * 94)
+    for s in grp_specs:
+        r = CL_RESULTS[s.key]
+        dc = r["cil_summary"]["final_avg"] - ref["cil_summary"]["final_avg"]
+        dt = r["til_summary"]["final_avg"] - ref["til_summary"]["final_avg"]
+        print(
+            f"  {s.short:<22} | {r['cil_summary']['final_avg']:5.2f}% ({dc:+5.2f}) | "
+            f"{r['til_summary']['final_avg']:5.2f}% ({dt:+5.2f}) | "
+            f"{r['til_summary']['old_retention']:6.2f}% | {r['til_summary']['final_new_task']:6.2f}% | "
+            f"{r['final_auroc']:5.3f} | {r['t1_metric_drift_curve'][-1]:7.4f}"
+        )
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "14 - continual learning.ipynb", cells)
+
+
 if __name__ == "__main__":
     build_notebook_01()
     build_notebook_02()
@@ -9489,3 +9913,4 @@ if __name__ == "__main__":
     build_notebook_11()
     build_notebook_12()
     build_notebook_13()
+    build_notebook_14()
