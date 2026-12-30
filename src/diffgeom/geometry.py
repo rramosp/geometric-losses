@@ -1648,7 +1648,6 @@ def coupled_subspace_predict(
         cross = torch.einsum("nap,mbp->nmab", W_eval.detach(), W_ref.detach())
         K_eval_ref = (cross * cross).sum(dim=(-2, -1))
         cls_scores = torch.stack(
-            [K_eval_ref[:, y_ref == c].mean(dim=-1) for c in range(n_classes)],
             [
                 K_eval_ref[:, y_ref == c].mean(dim=-1)
                 if (y_ref == c).any()
@@ -1660,32 +1659,17 @@ def coupled_subspace_predict(
         return cls_scores.argmax(dim=-1), cls_scores
 
 
-def fibered_dewitt_simplex_loss(
 def _fibered_dewitt_prod_dist_sq(
     model: MoonsMLP,
     X: torch.Tensor,
-    y: torch.Tensor,
     n_classes: int,
     h: float = 1e-3,
     tau: float = 0.75,
     graph_margin: float = 0.35,
-    temperature: float = 2.0,
-    anchor_weight: float = 0.08,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Exact S_C-equidistant product-manifold DeWitt simplex loss on (Sym^+_2)^C in O(N C) time.
-
-    Expects model output width d_L == 2 * n_classes (one 2D geometric fiber per class, invariant
-    under E(2)^C translations and rotations of every fiber). Uses a single batched (d_0 + 1)*N
-    FD pass (for d_0 = 2, 3N evaluations) and computes all C product-manifold DeWitt squared
-    distances in O(N C) operations via S_rest(n) + (d^2_act(n, c) - d^2_rest(n, c)).
-    """
     frame_2d: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Compute product-manifold DeWitt squared distances on (Sym^+_2)^C in O(N C) time."""
     N, d0 = X.shape
-    if d0 != 2:
-        raise ValueError(f"fibered_dewitt_simplex_loss expects 2D fiber base (got d_0={d0})")
-    basis = torch.eye(2, dtype=X.dtype, device=X.device) * h
-    X_shifted = (X[:, None, :] + basis[None, :, :]).reshape(2 * N, 2)
     q_frame = compute_canonical_2frame(X) if frame_2d is None else frame_2d
     X_shifted = (X[:, None, :] + h * q_frame.T[None, :, :]).reshape(2 * N, d0)
     Z_all = model(torch.cat([X, X_shifted], dim=0))  # (3N, 2*C)
@@ -1705,14 +1689,9 @@ def _fibered_dewitt_prod_dist_sq(
     s_rest = math.exp(-0.5 * graph_margin)
     ref_two = torch.stack([torch.diag(s_act), torch.eye(2, dtype=X.dtype, device=X.device) * s_rest], dim=0)
     d2_pair = compute_dewitt_dist_sq(g_fibers.reshape(N * n_classes, 2, 2), ref_two).reshape(N, n_classes, 2)
-    d2_act = d2_pair[:, :, 0]   # (N, C)
-    d2_rest = d2_pair[:, :, 1]  # (N, C)
     d2_act = d2_pair[:, :, 0]
     d2_rest = d2_pair[:, :, 1]
     return d2_rest.sum(dim=-1, keepdim=True) + (d2_act - d2_rest)
-
-    # Product-manifold squared DeWitt distance to prototype c: sum_{k != c} d2_rest(k) + d2_act(c)
-    d2_prod = d2_rest.sum(dim=-1, keepdim=True) + (d2_act - d2_rest)  # (N, C)
 
 def fibered_dewitt_simplex_loss(
     model: MoonsMLP,
@@ -1796,19 +1775,38 @@ def hyperboloid_dewitt_dist_sq(
     return (2.0 * (s_g - s_ref) ** 2 + 2.0 * acosh_sq).sum(dim=-1)
 
 
-def compute_canonical_2frame(X_ref: torch.Tensor) -> torch.Tensor:
+def compute_canonical_2frame(X_ref: torch.Tensor, max_samples: int = 4096) -> torch.Tensor:
     """Compute a deterministic top-2 PCA Stiefel 2-frame Q_0 in R^{d_0 x 2} from training inputs X_ref.
 
-    Fixing a canonical tangent 2-plane once at t = 0 avoids high-d_0 random-plane orientation washout
-    while keeping pullback metric evaluation at 3N forward passes (O(1) in d_0) and E(2)^K-invariant.
+    Supports both 2D feature tables (N, d_0) and higher-rank tensors such as images (N, C, H, W),
+    returning Q_0 of shape (d_0, 2) where d_0 = prod(X_ref.shape[1:]).
     """
-    d0 = X_ref.shape[1]
+    X_flat = X_ref.reshape(X_ref.shape[0], -1)
+    N, d0 = X_flat.shape
     if d0 == 2:
         return torch.eye(2, dtype=X_ref.dtype, device=X_ref.device)
     with torch.no_grad():
-        Xc = X_ref - X_ref.mean(dim=0, keepdim=True)
-        _, _, Vh = torch.linalg.svd(Xc, full_matrices=False)
-        Q0 = Vh[:2].T.clone()  # (d_0, 2)
+        if N > max_samples:
+            step = max(N // max_samples, 1)
+            X_sub = X_flat[::step][:max_samples]
+        else:
+            X_sub = X_flat
+        Xc = X_sub - X_sub.mean(dim=0, keepdim=True)
+        if d0 <= 256 and Xc.shape[0] <= 2048:
+            _, _, Vh = torch.linalg.svd(Xc, full_matrices=False)
+            Q0 = Vh[:2].T.clone()  # (d_0, 2)
+        else:
+            # Fast, deterministic top-2 right singular vectors for high-d_0 tensors (e.g. CIFAR images)
+            if Xc.shape[0] <= d0:
+                gram = Xc @ Xc.T
+                evals, evecs = torch.linalg.eigh(gram)
+                top_u = evecs[:, -2:].flip(-1)
+                Q0 = Xc.T @ top_u
+                Q0, _ = torch.linalg.qr(Q0)
+            else:
+                cov = Xc.T @ Xc
+                _, evecs = torch.linalg.eigh(cov)
+                Q0 = evecs[:, -2:].flip(-1).clone()
         for col in range(2):
             max_idx = int(Q0[:, col].abs().argmax().item())
             if float(Q0[max_idx, col].item()) < 0.0:
@@ -1877,29 +1875,27 @@ def build_log_fiber_prototypes(
 
 
 def fiber_hyperboloid_coords(
-    model: MoonsMLP,
+    model: nn.Module,
     X: torch.Tensor,
     n_fibers: int,
     frame_2d: torch.Tensor,
     h: float = 1e-3,
     metric_mode: MetricMode = "graph",
     eps: float = 1e-6,
+    use_fd: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Evaluate K 2x2 fiber pullback metrics along canonical 2-frame frame_2d in 3N forward passes."""
-    N, d0 = X.shape
-    X_sh = (X[:, None, :] + h * frame_2d.T[None, :, :]).reshape(2 * N, d0)
-    Z_all = model(torch.cat([X, X_sh], dim=0))  # (3N, 2*K)
-    z0 = Z_all[:N].reshape(N, n_fibers, 2)
-    z_sh = Z_all[N:].reshape(N, 2, n_fibers, 2)
-    dz = (z_sh - z0[:, None, :, :]) / h  # (N, 2_in, K, 2_out)
-    g_raw = torch.einsum("npka,nqka->nkpq", dz, dz)
+    """Evaluate K 2x2 fiber pullback metrics along canonical 2-frame frame_2d (supports 2D vectors & 4D images)."""
+    N = X.shape[0]
+    J_Q = compute_2d_slice_jacobian(model, X, frame_2d=frame_2d, use_fd=use_fd, h=h)  # (N, 2*K, 2)
+    J_f = J_Q.reshape(N, n_fibers, 2, 2)  # (N, K, 2_out, 2_in)
+    g_raw = torch.einsum("nkai,nkaj->nkij", J_f, J_f)
     eye2 = torch.eye(2, dtype=X.dtype, device=X.device)[None, None, :, :]
     g_fib = (eye2 + g_raw) if metric_mode == "graph" else (g_raw + eps * eye2)
     return sym2_to_hyperboloid(g_fib)
 
 
 def log_fiber_dewitt_loss(
-    model: MoonsMLP,
+    model: nn.Module,
     X: torch.Tensor,
     y: torch.Tensor,
     n_fibers: int,
@@ -1911,16 +1907,23 @@ def log_fiber_dewitt_loss(
     anchor_weight: float = 0.12,
     h: float = 1e-3,
     generator: torch.Generator | None = None,
+    use_fd: bool = True,
+    metric_mode: MetricMode = "graph",
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """O(1)-in-d_0, O(log C)-in-C Hyperboloid DeWitt loss with sampled negative prototypes.
 
-    Evaluates K = ceil(log2 C) 2D output fibers along canonical 2-frame frame_2d (3N forward passes)
-    and computes exact DeWitt distances only to the ground-truth prototype plus m_neg negatives.
+    Evaluates K 2D output fibers along canonical 2-frame frame_2d (3N FD passes when use_fd=True
+    or exact 2nd-order jacfwd when use_fd=False) and computes exact DeWitt distances to ground-truth
+    plus m_neg negative prototypes.
     """
     N = X.shape[0]
     n_classes = s_proto.shape[0]
-    s_g, u_g = fiber_hyperboloid_coords(model, X, n_fibers, frame_2d, h=h)
-    d2_pos = hyperboloid_dewitt_dist_sq(s_g, u_g, s_proto[y], u_proto_mink[y])  # (N,)
+    s_g, u_g = fiber_hyperboloid_coords(
+        model, X, n_fibers, frame_2d, h=h, metric_mode=metric_mode, use_fd=use_fd
+    )
+    sp = s_proto.to(dtype=X.dtype, device=X.device)
+    up = u_proto_mink.to(dtype=X.dtype, device=X.device)
+    d2_pos = hyperboloid_dewitt_dist_sq(s_g, u_g, sp[y], up[y])  # (N,)
 
     m_eff = min(m_neg, n_classes - 1)
     if m_eff == n_classes - 1:
@@ -1933,8 +1936,8 @@ def log_fiber_dewitt_loss(
     d2_neg = hyperboloid_dewitt_dist_sq(
         s_g[:, None, :],
         u_g[:, None, :, :],
-        s_proto[neg_idx],
-        u_proto_mink[neg_idx],
+        sp[neg_idx],
+        up[neg_idx],
     )  # (N, m_eff)
 
     logits = -temperature * torch.cat([d2_pos[:, None], d2_neg], dim=1)
@@ -1953,7 +1956,7 @@ def log_fiber_dewitt_loss(
 
 
 def log_fiber_dewitt_predict(
-    model: MoonsMLP,
+    model: nn.Module,
     X_eval: torch.Tensor,
     n_fibers: int,
     frame_2d: torch.Tensor,
@@ -1961,11 +1964,17 @@ def log_fiber_dewitt_predict(
     u_proto_mink: torch.Tensor,
     h: float = 1e-3,
     class_chunk: int = 64,
+    use_fd: bool = True,
+    metric_mode: MetricMode = "graph",
 ) -> torch.Tensor:
     """Memory-bounded nearest-prototype DeWitt inference on (Sym^+_2)^K in O(N K) working memory."""
     with torch.no_grad():
-        s_g, u_g = fiber_hyperboloid_coords(model, X_eval, n_fibers, frame_2d, h=h)
-        n_classes = s_proto.shape[0]
+        s_g, u_g = fiber_hyperboloid_coords(
+            model, X_eval, n_fibers, frame_2d, h=h, metric_mode=metric_mode, use_fd=use_fd
+        )
+        sp = s_proto.to(dtype=X_eval.dtype, device=X_eval.device)
+        up = u_proto_mink.to(dtype=X_eval.dtype, device=X_eval.device)
+        n_classes = sp.shape[0]
         best_d2 = torch.full((X_eval.shape[0],), float("inf"), dtype=X_eval.dtype, device=X_eval.device)
         best_cls = torch.zeros(X_eval.shape[0], dtype=torch.long, device=X_eval.device)
         for c_start in range(0, n_classes, class_chunk):
@@ -1973,8 +1982,8 @@ def log_fiber_dewitt_predict(
             d2_blk = hyperboloid_dewitt_dist_sq(
                 s_g[:, None, :],
                 u_g[:, None, :, :],
-                s_proto[None, c_start:c_end, :],
-                u_proto_mink[None, c_start:c_end, :, :],
+                sp[None, c_start:c_end, :],
+                up[None, c_start:c_end, :, :],
             )
             blk_min, blk_idx = d2_blk.min(dim=-1)
             mask = blk_min < best_d2
@@ -2197,6 +2206,1147 @@ def analytic_head_subspace_predict(
         return scores.argmax(dim=-1)
 
 
+# =============================================================================
+# 2D-Slice Operators & Extended Geometric Losses
+# (Bures-Wasserstein SPD, Grassmannian Gauss Map, Plucker Bivector)
+# =============================================================================
+
+
+def _sym2_inv_sqrt_analytic(g: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Closed-form Cayley-Hamilton inverse square root g^{-1/2} for (..., 2, 2) SPD tensors.
+
+    Avoids torch.linalg.eigh so autograd gradients remain completely smooth even when
+    both eigenvalues coincide (lambda_1 == lambda_2).
+    """
+    tr = torch.clamp(g[..., 0, 0] + g[..., 1, 1], min=2.0 * eps)
+    det = torch.clamp(g[..., 0, 0] * g[..., 1, 1] - g[..., 0, 1] * g[..., 1, 0], min=eps * eps)
+    s = torch.sqrt(det)
+    t = torch.sqrt(torch.clamp(tr + 2.0 * s, min=eps))
+    eye2 = torch.eye(2, dtype=g.dtype, device=g.device)
+    while eye2.ndim < g.ndim:
+        eye2 = eye2.unsqueeze(0)
+    return ((tr + s)[..., None, None] * eye2 - g) / (s * t)[..., None, None]
+
+
+def _eval_model_layer_batch(
+    model: nn.Module,
+    X_batch: torch.Tensor,
+    layer_idx: int | None = None,
+    params: dict[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Evaluate model output (or intermediate MoonsMLP layer) with optional explicit params dict."""
+    if not isinstance(model, MoonsMLP) or layer_idx is None:
+        if params is None:
+            return model(X_batch)
+        buffers = dict(model.named_buffers())
+        return functional_call(model, (params, buffers), (X_batch,))
+    l_idx = int(layer_idx)
+    if l_idx == 0:
+        return X_batch
+    if not (1 <= l_idx <= model.num_layers):
+        raise ValueError(f"layer_idx must be in [0, {model.num_layers}], got {l_idx}")
+    if params is None:
+        return model.forward_up_to_layer(X_batch, l_idx)
+    h = X_batch
+    for idx in range(l_idx):
+        w = params[f"layers.{idx}.weight"]
+        b = params[f"layers.{idx}.bias"]
+        h = F.linear(h, w, b)
+        if idx < model.num_layers - 1:
+            h = model._activate(h)
+        else:
+            h = model._activate_output(h)
+    return h
+
+
+def compute_2d_slice_jacobian(
+    model: nn.Module,
+    X: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    params: dict[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Compute 2D-slice pushed-forward tangent frame J_Q(x) = [D_{q1} Phi, D_{q2} Phi] of shape (N, d_l, 2).
+
+    Supports arbitrary nn.Module models (MLPs, CNNs) and arbitrary input shapes (N, *in_shape):
+    - use_fd=True: evaluates a single 3N batched forward-difference pass (pure 1st-order AD wrt theta).
+    - use_fd=False: computes exact 2-tangent directional derivatives via vmap(jacfwd) along the
+      2D slice u -> Phi(x + Q u) (exact 2nd-order AD wrt theta, strictly O(1) in input dimension d_0).
+    """
+    N = X.shape[0]
+    in_shape = X.shape[1:]
+    d0 = math.prod(in_shape)
+    q_frame = compute_canonical_2frame(X) if frame_2d is None else frame_2d.to(dtype=X.dtype, device=X.device)
+    if q_frame.shape != (d0, 2):
+        raise ValueError(f"frame_2d must have shape ({d0}, 2), got {tuple(q_frame.shape)}")
+    q_dirs = q_frame.T.reshape(2, *in_shape)
+
+    if use_fd:
+        X_3N = torch.cat([X, X + h * q_dirs[0], X + h * q_dirs[1]], dim=0)
+        Z_all = _eval_model_layer_batch(model, X_3N, layer_idx=layer_idx, params=params)
+        z0 = Z_all[:N]
+        z1 = Z_all[N : 2 * N]
+        z2 = Z_all[2 * N :]
+        return torch.stack([(z1 - z0) / h, (z2 - z0) / h], dim=-1)  # (N, d_l, 2)
+
+    if isinstance(model, MoonsMLP) and layer_idx is not None:
+        phi_single = _make_single_point_layer_fn(model, int(layer_idx), params=params)
+    else:
+        p_dict = dict(model.named_parameters()) if params is None else params
+        buffers = dict(model.named_buffers())
+
+        def phi_single(x_single: torch.Tensor) -> torch.Tensor:
+            return functional_call(model, (p_dict, buffers), (x_single.unsqueeze(0),)).squeeze(0)
+
+    u0 = torch.zeros(2, dtype=X.dtype, device=X.device)
+
+    def slice_jac_single(x_single: torch.Tensor) -> torch.Tensor:
+        def phi_slice(u: torch.Tensor) -> torch.Tensor:
+            return phi_single(x_single + u[0] * q_dirs[0] + u[1] * q_dirs[1])
+
+        return jacfwd(phi_slice)(u0)  # (d_l, 2)
+
+    return vmap(slice_jac_single)(X)
+
+
+def compute_2d_slice_metric(
+    model: nn.Module,
+    X: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    eps: float = 1e-6,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    params: dict[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Compute 2x2 pullback metric g_slice(x) = J_Q(x)^T J_Q(x) along a 2D tangent slice (N, 2, 2)."""
+    J_Q = compute_2d_slice_jacobian(
+        model, X, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, params=params
+    )
+    jtj = torch.einsum("nai,naj->nij", J_Q, J_Q)
+    eye2 = torch.eye(2, dtype=X.dtype, device=X.device).unsqueeze(0)
+    if metric_mode == "graph":
+        return eye2 + jtj
+    if metric_mode == "euclidean":
+        return jtj + eps * eye2
+    raise ValueError(f"Unsupported metric_mode for 2D slice metric: {metric_mode}")
+
+
+def _lift_frame_2d(
+    J_Q: torch.Tensor,
+    graph_embed: bool | Literal["auto"] = "auto",
+    proto_ambient_dim: int | None = None,
+) -> tuple[torch.Tensor, bool]:
+    """Optionally lift J_Q (N, d_l, 2) into the graph immersion tangent frame [I_2; J_Q] (N, 2+d_l, 2)."""
+    N, d_l, _ = J_Q.shape
+    if graph_embed == "auto":
+        if proto_ambient_dim is not None:
+            if proto_ambient_dim == d_l + 2:
+                use_graph = True
+            elif proto_ambient_dim == d_l:
+                use_graph = False
+            else:
+                raise ValueError(
+                    f"Prototype ambient dim ({proto_ambient_dim}) matches neither output_dim ({d_l}) "
+                    f"nor graph-lifted dim ({d_l + 2})."
+                )
+        else:
+            use_graph = d_l <= 2
+    else:
+        use_graph = bool(graph_embed)
+
+    if not use_graph:
+        return J_Q, False
+    eye2 = torch.eye(2, dtype=J_Q.dtype, device=J_Q.device).unsqueeze(0).expand(N, 2, 2)
+    return torch.cat([eye2, J_Q], dim=1), True
+
+
+# --- 1. Bures-Wasserstein SPD Metric Loss (2D Slice) ---
+
+
+def _sym2_sqrt_analytic(g: torch.Tensor, eps: float = 1e-10) -> torch.Tensor:
+    """Analytic closed-form square root of (..., 2, 2) SPD matrices with smooth gradients at lambda_1 = lambda_2."""
+    g00 = g[..., 0, 0]
+    g11 = g[..., 1, 1]
+    g01 = 0.5 * (g[..., 0, 1] + g[..., 1, 0])
+    tr = torch.clamp(g00 + g11, min=eps)
+    det = torch.clamp(g00 * g11 - g01 * g01, min=eps * eps)
+    s = torch.sqrt(det)
+    denom = torch.sqrt(torch.clamp(tr + 2.0 * s, min=eps))
+    return torch.stack(
+        [
+            torch.stack([(g00 + s) / denom, g01 / denom], dim=-1),
+            torch.stack([g01 / denom, (g11 + s) / denom], dim=-1),
+        ],
+        dim=-2,
+    )
+
+
+def compute_pca_tangent_basis(
+    X: torch.Tensor,
+    rank: int = 32,
+    max_samples: int = 4096,
+) -> torch.Tensor:
+    """Compute a deterministic top-r orthonormal PCA tangent basis U_r of shape (d_0, r) for Stiefel slice sampling."""
+    with torch.no_grad():
+        N = X.shape[0]
+        X_flat = X.reshape(N, -1)
+        d0 = X_flat.shape[1]
+        r_eff = max(2, min(int(rank), d0, N - 1 if N > 2 else d0))
+        if d0 <= r_eff:
+            return torch.eye(d0, dtype=X.dtype, device=X.device)
+        if N > max_samples:
+            step = max(N // max_samples, 1)
+            X_sub = X_flat[::step][:max_samples]
+        else:
+            X_sub = X_flat
+        Xc = X_sub - X_sub.mean(dim=0, keepdim=True)
+        if d0 <= 256 and Xc.shape[0] <= 2048:
+            _, _, Vh = torch.linalg.svd(Xc, full_matrices=False)
+            U_r = Vh[:r_eff].T.clone()
+        elif Xc.shape[0] <= d0:
+            gram = Xc @ Xc.T
+            _, evecs = torch.linalg.eigh(gram)
+            top_u = evecs[:, -r_eff:].flip(-1)
+            U_r = Xc.T @ top_u
+            U_r, _ = torch.linalg.qr(U_r)
+        else:
+            cov = Xc.T @ Xc
+            _, evecs = torch.linalg.eigh(cov)
+            U_r = evecs[:, -r_eff:].flip(-1).clone()
+        for col in range(U_r.shape[1]):
+            max_idx = int(U_r[:, col].abs().argmax().item())
+            if float(U_r[max_idx, col].item()) < 0.0:
+                U_r[:, col] = -U_r[:, col]
+        return U_r.contiguous()
+
+
+def sample_stiefel_2frame(
+    base_frame_2d: torch.Tensor,
+    pca_basis: torch.Tensor | None = None,
+    slice_jitter: float = 0.25,
+    random_sign: bool = True,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample a perturbed 2-frame on St(2, d_0) around base_frame_2d preserving exact column norms and orientation."""
+    with torch.no_grad():
+        d0 = base_frame_2d.shape[0]
+        scale_q = torch.clamp(base_frame_2d[:, 0].norm(), min=1e-12)
+        Q0 = base_frame_2d / scale_q
+
+        if slice_jitter > 0.0 and d0 > 2:
+            if pca_basis is not None and pca_basis.shape[1] > 2:
+                U_comp = pca_basis[:, 2:].to(dtype=Q0.dtype, device=Q0.device)
+                Z = torch.randn((U_comp.shape[1], 2), generator=generator, dtype=Q0.dtype, device=Q0.device)
+                delta = U_comp @ Z
+            else:
+                Z = torch.randn((d0, 2), generator=generator, dtype=Q0.dtype, device=Q0.device)
+                delta = Z - Q0 @ (Q0.T @ Z)
+            delta = delta / torch.clamp(delta.norm(dim=0, keepdim=True), min=1e-12)
+            Q_new, _ = torch.linalg.qr(Q0 + float(slice_jitter) * delta)
+            # Align individual column signs with Q0 so g_12 never suffers an accidental reflection flip
+            dots = (Q_new * Q0).sum(dim=0, keepdim=True)
+            Q_new = Q_new * torch.where(dots < 0.0, -torch.ones_like(dots), torch.ones_like(dots))
+        else:
+            Q_new = Q0
+
+        if random_sign:
+            flip = torch.rand((), generator=generator, device=Q0.device).item() < 0.5
+            if flip:
+                Q_new = -Q_new
+        return (Q_new * scale_q).contiguous()
+
+
+def compute_2d_slice_central_jacobian_and_flatness(
+    model: nn.Module,
+    X: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    h: float = 2e-2,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute O(h^2) central-difference 2D-slice Jacobian J_Q and directional flatness penalty via a 5N stencil."""
+    N = X.shape[0]
+    in_shape = X.shape[1:]
+    d0 = math.prod(in_shape)
+    q_frame = compute_canonical_2frame(X) if frame_2d is None else frame_2d.to(dtype=X.dtype, device=X.device)
+    if q_frame.shape != (d0, 2):
+        raise ValueError(f"frame_2d must have shape ({d0}, 2), got {tuple(q_frame.shape)}")
+    q_dirs = q_frame.T.reshape(2, *in_shape)
+    s1 = h * q_dirs[0]
+    s2 = h * q_dirs[1]
+    X_5N = torch.cat([X, X + s1, X - s1, X + s2, X - s2], dim=0)
+    Z_all = _eval_model_layer_batch(model, X_5N, layer_idx=layer_idx, params=params).reshape(5, N, -1)
+    z0, zp1, zm1, zp2, zm2 = Z_all[0], Z_all[1], Z_all[2], Z_all[3], Z_all[4]
+    d1 = (zp1 - zm1) / (2.0 * h)
+    d2 = (zp2 - zm2) / (2.0 * h)
+    J_Q = torch.stack([d1, d2], dim=-1)  # (N, d_l, 2)
+    h11 = (zp1 - 2.0 * z0 + zm1) / (h * h)
+    h22 = (zp2 - 2.0 * z0 + zm2) / (h * h)
+    flatness = 0.5 * (h11.pow(2).mean() + h22.pow(2).mean())
+    return J_Q, flatness
+
+
+def bures_wasserstein_geodesic_interp(
+    G_a: torch.Tensor,
+    G_b: torch.Tensor,
+    lam: torch.Tensor | float,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Exact McCann / Bures-Wasserstein optimal-transport geodesic G_{A->B}(lam) on (..., 2, 2) SPD matrices."""
+    A = G_a
+    B = G_b.to(dtype=A.dtype, device=A.device)
+    A_sq = _sym2_sqrt_analytic(A, eps=eps)
+    A_isq = _sym2_inv_sqrt_analytic(A, eps=eps)
+    M = torch.einsum("...ij,...jk,...kl->...il", A_sq, B, A_sq)
+    M = 0.5 * (M + M.transpose(-1, -2))
+    M_sq = _sym2_sqrt_analytic(M, eps=eps)
+    T = torch.einsum("...ij,...jk,...kl->...il", A_isq, M_sq, A_isq)
+    T = 0.5 * (T + T.transpose(-1, -2))
+
+    if isinstance(lam, torch.Tensor):
+        lam_t = lam.to(dtype=A.dtype, device=A.device)
+        while lam_t.ndim < A.ndim:
+            lam_t = lam_t.unsqueeze(-1)
+    else:
+        lam_t = torch.tensor(float(lam), dtype=A.dtype, device=A.device)
+
+    eye2 = torch.eye(2, dtype=A.dtype, device=A.device)
+    C_map = (1.0 - lam_t) * eye2 + lam_t * T
+    G_interp = torch.einsum("...ij,...jk,...kl->...il", C_map, A, C_map)
+    return 0.5 * (G_interp + G_interp.transpose(-1, -2))
+
+
+def compute_bures_wasserstein_matched_dist_sq(
+    g: torch.Tensor,
+    target_g: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Elementwise squared Bures-Wasserstein distance between matched (N, 2, 2) or (N, K, 2, 2) SPD tensors -> (N,)."""
+    t = target_g.to(dtype=g.dtype, device=g.device)
+    if g.shape != t.shape:
+        raise ValueError(f"g shape {tuple(g.shape)} must match target_g shape {tuple(t.shape)}")
+    tr_g = g[..., 0, 0] + g[..., 1, 1]
+    tr_t = t[..., 0, 0] + t[..., 1, 1]
+    det_g = torch.clamp(g[..., 0, 0] * g[..., 1, 1] - g[..., 0, 1] * g[..., 1, 0], min=0.0)
+    det_t = torch.clamp(t[..., 0, 0] * t[..., 1, 1] - t[..., 0, 1] * t[..., 1, 0], min=0.0)
+    tr_prod = g[..., 0, 0] * t[..., 0, 0] + g[..., 1, 1] * t[..., 1, 1] + 2.0 * g[..., 0, 1] * t[..., 0, 1]
+    sqrt_det = torch.sqrt(det_g * det_t + eps * eps)
+    inner = torch.clamp(tr_prod + 2.0 * sqrt_det, min=0.0)
+    d2 = torch.clamp(tr_g + tr_t - 2.0 * torch.sqrt(inner + eps * eps), min=0.0)
+    return d2.sum(dim=-1) if g.ndim == 4 else d2
+
+
+def compute_bures_wasserstein_dist_sq(
+    g: torch.Tensor,
+    prototypes: torch.Tensor,
+    eps: float = 1e-8,
+    return_per_fiber: bool = False,
+) -> torch.Tensor:
+    """Closed-form squared Bures-Wasserstein geodesic distance on 2x2 PSD/SPD matrices (or K-fiber products).
+
+    Supports both single-fiber g: (N, 2, 2), prototypes: (C, 2, 2) and multi-fiber product manifolds
+    g: (N, K, 2, 2), prototypes: (C, K, 2, 2), summing exact squared BW distances across K fibers:
+        d_BW^2(g, G^*_c) = sum_k [ Tr(g_k) + Tr(G^*_{c,k}) - 2 sqrt( Tr(g_k G^*_{c,k}) + 2 sqrt(det g_k det G^*_{c,k}) ) ]
+    Smooth all the way to rank-deficient (det g -> 0) boundaries with no log singularity.
+    """
+    p = prototypes.to(dtype=g.dtype, device=g.device)
+    if g.ndim == 3 and p.ndim == 3:
+        tr_g = g[:, 0, 0] + g[:, 1, 1]  # (N,)
+        tr_p = p[:, 0, 0] + p[:, 1, 1]  # (C,)
+        det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=0.0)
+        det_p = torch.clamp(p[:, 0, 0] * p[:, 1, 1] - p[:, 0, 1] * p[:, 1, 0], min=0.0)
+        tr_prod = torch.einsum("nij,cji->nc", g, p)
+        sqrt_det_prod = torch.sqrt(det_g[:, None] * det_p[None, :] + eps * eps)
+        inner = torch.clamp(tr_prod + 2.0 * sqrt_det_prod, min=0.0)
+        return torch.clamp(tr_g[:, None] + tr_p[None, :] - 2.0 * torch.sqrt(inner + eps * eps), min=0.0)
+
+    if g.ndim == 4 and p.ndim == 4:
+        tr_g = g[:, :, 0, 0] + g[:, :, 1, 1]  # (N, K)
+        tr_p = p[:, :, 0, 0] + p[:, :, 1, 1]  # (C, K)
+        det_g = torch.clamp(g[:, :, 0, 0] * g[:, :, 1, 1] - g[:, :, 0, 1] * g[:, :, 1, 0], min=0.0)
+        det_p = torch.clamp(p[:, :, 0, 0] * p[:, :, 1, 1] - p[:, :, 0, 1] * p[:, :, 1, 0], min=0.0)
+        # Fast trace product across (N, C, K) via per-fiber elementwise sum of symmetric entries
+        tr_prod = (
+            g[:, None, :, 0, 0] * p[None, :, :, 0, 0]
+            + g[:, None, :, 1, 1] * p[None, :, :, 1, 1]
+            + 2.0 * g[:, None, :, 0, 1] * p[None, :, :, 0, 1]
+        )  # (N, C, K)
+        sqrt_det_prod = torch.sqrt(det_g[:, None, :] * det_p[None, :, :] + eps * eps)
+        inner = torch.clamp(tr_prod + 2.0 * sqrt_det_prod, min=0.0)
+        d2_fib = torch.clamp(tr_g[:, None, :] + tr_p[None, :, :] - 2.0 * torch.sqrt(inner + eps * eps), min=0.0)
+        if return_per_fiber:
+            return d2_fib  # (N, C, K)
+        return d2_fib.sum(dim=-1)  # (N, C)
+
+    raise ValueError(f"Unsupported shapes for g {tuple(g.shape)} and prototypes {tuple(p.shape)}")
+
+
+def build_bures_wasserstein_prototypes(
+    n_classes: int,
+    scale: float = 1.25,
+    ratio: float = 3.6,
+    metric_mode: MetricMode = "euclidean",
+    n_fibers: int = 1,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float64,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Construct C well-separated 2x2 SPD prototypes G^*_c on Sym^+_2 (n_fibers=1) or (Sym^+_2)^K (n_fibers>1).
+
+    - n_fibers = 1: returns (C, 2, 2); exact equidistant simplex for C=2,3,4 and trigonal bipyramid for C=5.
+    - n_fibers > 1: returns (C, K, 2, 2) via repulsive spherical dispersion in 3K-dim SPD square-root coordinates,
+      eliminating prototype crowding for many-class problems (e.g. CIFAR-100 with C=100, K=16, d_L=32).
+    """
+    if n_classes < 2:
+        raise ValueError(f"n_classes must be >= 2, got {n_classes}")
+    if n_fibers < 1:
+        raise ValueError(f"n_fibers must be >= 1, got {n_fibers}")
+
+    if n_fibers > 1:
+        dim_tan = 3 * n_fibers
+        with torch.no_grad():
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            if n_classes <= dim_tan + 1:
+                centered = torch.eye(n_classes, dtype=dtype) - (1.0 / float(n_classes))
+                u_svd, _, _ = torch.linalg.svd(centered, full_matrices=False)
+                simp = u_svd[:, : n_classes - 1] * math.sqrt(float(n_classes) / float(n_classes - 1))
+                V = torch.zeros(n_classes, dim_tan, dtype=dtype)
+                V[:, : n_classes - 1] = simp
+                q_bal, _ = torch.linalg.qr(torch.randn(dim_tan, dim_tan, generator=gen, dtype=dtype))
+                V = V @ q_bal.T
+            else:
+                V = F.normalize(torch.randn(n_classes, dim_tan, generator=gen, dtype=dtype), dim=-1)
+                for _ in range(80):
+                    dist_sq = torch.clamp(2.0 - 2.0 * (V @ V.T), min=1e-5)
+                    dist_sq.fill_diagonal_(100.0)
+                    inv_d4 = 1.0 / (dist_sq * dist_sq)
+                    inv_d4.fill_diagonal_(0.0)
+                    grad_v = inv_d4 @ V - inv_d4.sum(dim=-1, keepdim=True) * V
+                    step_dir = grad_v / torch.clamp(grad_v.norm(dim=-1, keepdim=True), min=1e-12)
+                    V = F.normalize(V - 0.08 * step_dir, dim=-1)
+
+            # Map each fiber's 3-vector to a well-conditioned SPD square root S, then G = S^2
+            V_fib = V.reshape(n_classes, n_fibers, 3) * math.sqrt(float(n_fibers))
+            if metric_mode == "graph":
+                min_r = 1.15
+                r0_base = max(scale, min_r + 0.55)
+                r0 = r0_base + 0.35 * torch.tanh(V_fib[..., 0])
+            else:
+                min_r = 0.15 * scale
+                r0_base = float(scale)
+                r0 = r0_base * (1.0 + 0.35 * torch.tanh(V_fib[..., 0]))
+            aniso_mag = torch.sqrt(V_fib[..., 1] ** 2 + V_fib[..., 2] ** 2 + 1e-12)
+            max_aniso = (r0 - min_r) * 0.85
+            aniso_r = max_aniso * torch.tanh(aniso_mag)
+            r1 = aniso_r * (V_fib[..., 1] / aniso_mag)
+            r2 = aniso_r * (V_fib[..., 2] / aniso_mag)
+            S = torch.stack(
+                [torch.stack([r0 + r1, r2], dim=-1), torch.stack([r2, r0 - r1], dim=-1)], dim=-2
+            )  # (C, K, 2, 2)
+            G_out = torch.einsum("ckij,ckjl->ckil", S, S)
+            return G_out.to(dtype=dtype, device=device)
+
+    def rot_spd(theta: float, a_axis: float, b_axis: float) -> torch.Tensor:
+        c_val, s_val = math.cos(theta), math.sin(theta)
+        R = torch.tensor([[c_val, -s_val], [s_val, c_val]], dtype=dtype, device=device)
+        D = torch.diag(torch.tensor([a_axis * a_axis, b_axis * b_axis], dtype=dtype, device=device))
+        return R @ D @ R.T
+
+    min_axis = 1.15 if metric_mode == "graph" else 0.15
+    beta = max(scale / math.sqrt(ratio), min_axis)
+    alpha = max(scale * math.sqrt(ratio), beta * math.sqrt(ratio))
+    eye2 = torch.eye(2, dtype=dtype, device=device)
+
+    if n_classes == 2:
+        return torch.stack([rot_spd(0.0, alpha, beta), rot_spd(0.5 * math.pi, alpha, beta)], dim=0)
+    if n_classes == 3:
+        return torch.stack([rot_spd(math.pi * c / 3.0, alpha, beta) for c in range(3)], dim=0)
+
+    # Pairwise squared BW distance between 60-deg rotated base ellipses
+    g0 = rot_spd(0.0, alpha, beta)
+    g1 = rot_spd(math.pi / 3.0, alpha, beta)
+    d01_sq = compute_bures_wasserstein_dist_sq(g0.unsqueeze(0), g1.unsqueeze(0), eps=1e-14)[0, 0].item()
+    disc = math.sqrt(max(2.0 * d01_sq - (alpha - beta) ** 2, 1e-12))
+    gamma_plus = 0.5 * (alpha + beta + disc)
+    gamma_minus = 0.5 * (alpha + beta - disc)
+
+    if n_classes == 4:
+        return torch.stack(
+            [
+                rot_spd(0.0, alpha, beta),
+                rot_spd(math.pi / 3.0, alpha, beta),
+                rot_spd(2.0 * math.pi / 3.0, alpha, beta),
+                (gamma_plus * gamma_plus) * eye2,
+            ],
+            dim=0,
+        )
+
+    if n_classes == 5 and gamma_minus >= min_axis:
+        return torch.stack(
+            [
+                rot_spd(0.0, alpha, beta),
+                rot_spd(math.pi / 3.0, alpha, beta),
+                rot_spd(2.0 * math.pi / 3.0, alpha, beta),
+                (gamma_plus * gamma_plus) * eye2,
+                (gamma_minus * gamma_minus) * eye2,
+            ],
+            dim=0,
+        )
+
+    protos: list[torch.Tensor] = []
+    n_poles = 2 if gamma_minus >= min_axis else 1
+    n_ring = n_classes - n_poles
+    for c in range(n_ring):
+        shell_mult = 1.0 if (c % 2 == 0 or n_ring <= 4) else 1.45
+        protos.append(rot_spd(math.pi * c / n_ring, alpha * shell_mult, beta * shell_mult))
+    protos.append((gamma_plus * gamma_plus * 1.15) * eye2)
+    if n_poles == 2:
+        protos.append((max(gamma_minus, min_axis) ** 2) * eye2)
+    return torch.stack(protos[:n_classes], dim=0)
+
+
+def _jacobian_to_bw_metric(
+    J_Q: torch.Tensor,
+    prototypes: torch.Tensor,
+    metric_mode: MetricMode = "euclidean",
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Convert (N, d_out, 2) 2D-slice Jacobian J_Q into (N, 2, 2) or (N, K, 2, 2) SPD metric matching prototypes."""
+    N, d_out, _ = J_Q.shape
+    if prototypes.ndim == 3:
+        jtj = torch.einsum("nai,naj->nij", J_Q, J_Q)
+        eye2 = torch.eye(2, dtype=J_Q.dtype, device=J_Q.device).unsqueeze(0)
+        return (eye2 + jtj) if metric_mode == "graph" else (jtj + eps * eye2)
+    if prototypes.ndim == 4:
+        k_fib = prototypes.shape[1]
+        if d_out % k_fib != 0:
+            raise ValueError(f"Output dim {d_out} must be divisible by n_fibers={k_fib}")
+        f_dim = d_out // k_fib
+        J_f = J_Q.reshape(N, k_fib, f_dim, 2)
+        jtj = torch.einsum("nkai,nkaj->nkij", J_f, J_f)
+        eye2 = torch.eye(2, dtype=J_Q.dtype, device=J_Q.device)[None, None, :, :]
+        return (eye2 + jtj) if metric_mode == "graph" else (jtj + eps * eye2)
+    raise ValueError(f"prototypes must have shape (C, 2, 2) or (C, K, 2, 2), got {tuple(prototypes.shape)}")
+
+
+def _compute_bw_metric_for_prototypes(
+    model: nn.Module,
+    X: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Compute (N, 2, 2) or (N, K, 2, 2) 2D-slice metric matching prototypes shape."""
+    if prototypes.ndim == 3:
+        return compute_2d_slice_metric(
+            model,
+            X,
+            frame_2d=frame_2d,
+            layer_idx=layer_idx,
+            metric_mode=metric_mode,
+            eps=eps,
+            use_fd=use_fd,
+            h=h,
+            params=params,
+        )
+    if prototypes.ndim == 4:
+        J_Q = compute_2d_slice_jacobian(
+            model, X, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, params=params
+        )
+        return _jacobian_to_bw_metric(J_Q, prototypes, metric_mode=metric_mode, eps=eps)
+    raise ValueError(f"prototypes must have shape (C, 2, 2) or (C, K, 2, 2), got {tuple(prototypes.shape)}")
+
+
+def bures_wasserstein_loss_from_metric(
+    g: torch.Tensor,
+    y: torch.Tensor,
+    prototypes: torch.Tensor,
+    temperature: float = 2.5,
+    anchor_weight: float = 0.15,
+    eps: float = 1e-8,
+    fiber_dropout: float = 0.0,
+    label_smoothing: float = 0.0,
+    barycenter_weight: float = 0.0,
+    barycenter_scale: float | None = None,
+    y_mix: torch.Tensor | None = None,
+    lam_mix: torch.Tensor | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute Bures-Wasserstein Voronoi + Frechet anchor loss with optional native SPD regularizers."""
+    p = prototypes.to(dtype=g.dtype, device=g.device)
+    if g.ndim == 4 and fiber_dropout > 0.0:
+        d2_fib = compute_bures_wasserstein_dist_sq(g, p, eps=eps, return_per_fiber=True)  # (N, C, K)
+        N_b, _, K_b = d2_fib.shape
+        keep_prob = max(1.0 - float(fiber_dropout), 1e-3)
+        mask = (torch.rand((N_b, 1, K_b), generator=generator, device=g.device) < keep_prob).to(g.dtype)
+        # Ensure at least one fiber survives per sample
+        empty_rows = mask.sum(dim=-1) == 0
+        if empty_rows.any():
+            mask = mask.clone()
+            mask[empty_rows, 0] = 1.0
+        d2 = (d2_fib * mask).sum(dim=-1) / keep_prob
+    else:
+        d2 = compute_bures_wasserstein_dist_sq(g, p, eps=eps)
+
+    logits = -0.5 * temperature * d2
+    if y_mix is not None and lam_mix is not None:
+        lam_1d = lam_mix.to(dtype=g.dtype, device=g.device).reshape(-1)
+        ce_a = F.cross_entropy(logits, y, reduction="none", label_smoothing=label_smoothing)
+        ce_b = F.cross_entropy(logits, y_mix, reduction="none", label_smoothing=label_smoothing)
+        loss_vor = ((1.0 - lam_1d) * ce_a + lam_1d * ce_b).mean()
+        # Exact McCann optimal-transport geodesic anchor between prototypes G^*_y and G^*_{y_mix}
+        G_geo = bures_wasserstein_geodesic_interp(p[y], p[y_mix], lam_1d, eps=eps)
+        loss_anc = compute_bures_wasserstein_matched_dist_sq(g, G_geo, eps=eps).mean()
+    else:
+        loss_vor = F.cross_entropy(logits, y, label_smoothing=label_smoothing)
+        loss_anc = d2.gather(1, y.unsqueeze(1)).mean()
+
+    total = loss_vor + anchor_weight * loss_anc
+
+    loss_bary_val = 0.0
+    if barycenter_weight > 0.0:
+        if barycenter_scale is None:
+            bary_var = 0.5 * (p[..., 0, 0] + p[..., 1, 1]).mean().item()
+        else:
+            bary_var = float(barycenter_scale) ** 2
+        eye2 = torch.eye(2, dtype=g.dtype, device=g.device)
+        bary_target = (bary_var * eye2).expand_as(g)
+        d2_bary = compute_bures_wasserstein_matched_dist_sq(g, bary_target, eps=eps)
+        k_div = float(g.shape[1]) if g.ndim == 4 else 1.0
+        loss_bary = d2_bary.mean() / k_div
+        total = total + float(barycenter_weight) * loss_bary
+        loss_bary_val = loss_bary.item()
+
+    with torch.no_grad():
+        preds = d2.argmin(dim=-1)
+        acc = (preds == y).to(g.dtype).mean().item()
+    return total, {
+        "loss_total": total.item(),
+        "loss_voronoi": loss_vor.item(),
+        "mean_bw_d2": loss_anc.item(),
+        "loss_bary": loss_bary_val,
+        "geom_acc": acc,
+    }
+
+
+def bures_wasserstein_loss(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    temperature: float = 2.5,
+    anchor_weight: float = 0.15,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+    slice_jitter: float = 0.0,
+    pca_basis: torch.Tensor | None = None,
+    random_slice_sign: bool = False,
+    fiber_dropout: float = 0.0,
+    h_max: float | None = None,
+    label_smoothing: float = 0.0,
+    barycenter_weight: float = 0.0,
+    barycenter_scale: float | None = None,
+    mixup_alpha: float = 0.0,
+    flatness_weight: float = 0.0,
+    h_flat: float = 2e-2,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """2D-slice Bures-Wasserstein SPD loss with use_fd toggle and all 7 native geometric regularizers."""
+    X_in = X
+    y_mix: torch.Tensor | None = None
+    lam_mix: torch.Tensor | None = None
+
+    # Regularizer #6: McCann optimal-transport geodesic Mixup
+    if mixup_alpha > 0.0 and X.shape[0] > 1:
+        a = float(mixup_alpha)
+        # Sample Beta(a, a) deterministically via Gamma ratio when generator is supplied
+        if generator is None:
+            lam_mix = torch.distributions.Beta(a, a).sample((X.shape[0],)).to(dtype=X.dtype, device=X.device)
+        else:
+            # Uniform-to-Beta via torch.empty + CPU numpy-free inverse or standard Beta when a == 1.0,
+            # or Marsaglia/sum-of-logs for general alpha; use Gamma via CPU RNG seeded from generator
+            seed_mix = int(torch.randint(0, 2**31 - 1, (), generator=generator).item())
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(seed_mix)
+                lam_mix = torch.distributions.Beta(a, a).sample((X.shape[0],)).to(dtype=X.dtype, device=X.device)
+        perm = torch.randperm(X.shape[0], generator=generator, device=X.device)
+        lam_x = lam_mix.reshape(X.shape[0], *([1] * (X.ndim - 1)))
+        X_in = (1.0 - lam_x) * X + lam_x * X[perm]
+        y_mix = y[perm]
+
+    # Regularizer #1: Stochastic tangent-slice jitter on St(2, d_0) + random global sign
+    frame_eff = frame_2d
+    if (slice_jitter > 0.0 or random_slice_sign) and frame_2d is not None:
+        frame_eff = sample_stiefel_2frame(
+            frame_2d,
+            pca_basis=pca_basis,
+            slice_jitter=slice_jitter,
+            random_sign=random_slice_sign,
+            generator=generator,
+        )
+
+    # Regularizer #3: Multi-scale tangent-ball radius jitter h ~ LogUniform(h, h_max)
+    h_eff = float(h)
+    if use_fd and h_max is not None and h_max > h:
+        u_r = torch.rand((), generator=generator).item()
+        h_eff = math.exp(math.log(h) + u_r * (math.log(float(h_max)) - math.log(h)))
+
+    # Regularizer #7: Central-difference 5N flatness penalty (optional)
+    loss_flat = None
+    if flatness_weight > 0.0 and use_fd:
+        J_Q, loss_flat = compute_2d_slice_central_jacobian_and_flatness(
+            model, X_in, frame_2d=frame_eff, layer_idx=layer_idx, h=h_flat, params=params
+        )
+        g = _jacobian_to_bw_metric(J_Q, prototypes, metric_mode=metric_mode, eps=eps)
+    else:
+        g = _compute_bw_metric_for_prototypes(
+            model,
+            X_in,
+            prototypes,
+            frame_2d=frame_eff,
+            layer_idx=layer_idx,
+            metric_mode=metric_mode,
+            use_fd=use_fd,
+            h=h_eff,
+            eps=eps,
+            params=params,
+        )
+
+    total, metrics = bures_wasserstein_loss_from_metric(
+        g,
+        y,
+        prototypes,
+        temperature=temperature,
+        anchor_weight=anchor_weight,
+        fiber_dropout=fiber_dropout,
+        label_smoothing=label_smoothing,
+        barycenter_weight=barycenter_weight,
+        barycenter_scale=barycenter_scale,
+        y_mix=y_mix,
+        lam_mix=lam_mix,
+        generator=generator,
+    )
+    if loss_flat is not None:
+        total = total + float(flatness_weight) * loss_flat
+        metrics["loss_flatness"] = loss_flat.item()
+        metrics["loss_total"] = total.item()
+    return total, metrics
+
+
+def bures_wasserstein_predict(
+    model: nn.Module,
+    X_eval: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Classify points X_eval by nearest Bures-Wasserstein geodesic prototype on Sym^+_2 or (Sym^+_2)^K."""
+    with torch.no_grad():
+        g = _compute_bw_metric_for_prototypes(
+            model,
+            X_eval,
+            prototypes,
+            frame_2d=frame_2d,
+            layer_idx=layer_idx,
+            metric_mode=metric_mode,
+            use_fd=use_fd,
+            h=h,
+            eps=eps,
+        )
+        return compute_bures_wasserstein_dist_sq(
+            g, prototypes.to(dtype=g.dtype, device=g.device)
+        ).argmin(dim=-1)
+
+
+# --- 2. Grassmannian Gauss Map Loss (2D Slice on Gr(2, m)) ---
+
+
+def compute_gauss_map_frame(
+    model: MoonsMLP,
+    X: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    proto_ambient_dim: int | None = None,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute orthonormalized 2D Gauss-map tangent frame U(x) = F(x) g(x)^{-1/2} in Gr(2, m).
+
+    Returns (U, g) where U has shape (N, m, 2) with U^T U = I_2 and g = F^T F + eps*I_2 has shape (N, 2, 2).
+    """
+    J_Q = compute_2d_slice_jacobian(
+        model, X, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, params=params
+    )
+    F_mat, _ = _lift_frame_2d(J_Q, graph_embed=graph_embed, proto_ambient_dim=proto_ambient_dim)
+    eye2 = torch.eye(2, dtype=X.dtype, device=X.device).unsqueeze(0)
+    g = torch.einsum("nmi,nmj->nij", F_mat, F_mat) + eps * eye2
+    g_isq = _sym2_inv_sqrt_analytic(g, eps=1e-8)
+    U = torch.einsum("nmi,nij->nmj", F_mat, g_isq)
+    return U, g
+
+
+def compute_grassmann_chordal_dist_sq(
+    U: torch.Tensor,
+    prototypes: torch.Tensor,
+) -> torch.Tensor:
+    """Squared Grassmannian chordal distance d_chord^2(U, U^*_c) = 2 - ||U^T U^*_c||_F^2 in [0, 2]."""
+    N, m, _ = U.shape
+    p = prototypes.to(dtype=U.dtype, device=U.device)
+    C = p.shape[0]
+    U_flat = U.permute(0, 2, 1).reshape(N * 2, m)
+    P_flat = p.permute(1, 0, 2).reshape(m, C * 2)
+    ov = (U_flat @ P_flat).reshape(N, 2, C, 2)
+    return torch.clamp(2.0 - (ov * ov).sum(dim=(1, 3)), min=0.0)
+
+
+def build_grassmann_prototypes(
+    n_classes: int,
+    output_dim: int,
+    graph_embed: bool | Literal["auto"] = "auto",
+    graph_scale: float = 2.5,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float64,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Build C maximally separated orthonormal 2-plane prototypes U^*_c on Gr(2, m).
+
+    - If graph_embed=False (default when output_dim >= 3): m = output_dim. When output_dim >= 2*C,
+      returns strictly mutually orthogonal 2-planes (U_a^T U_b = 0). Otherwise disperses C frames
+      on Gr(2, output_dim) by minimizing the Grassmannian frame potential sum_{a!=b} ||U_a^T U_b||_F^4.
+    - If graph_embed=True (default when output_dim <= 2): m = 2 + output_dim, optimizing realizable
+      graph tangent frames [I_2; M_c] so every prototype is exactly reachable by the network.
+    """
+    if n_classes < 2:
+        raise ValueError(f"n_classes must be >= 2, got {n_classes}")
+    use_graph = (output_dim <= 2) if graph_embed == "auto" else bool(graph_embed)
+    if not use_graph and output_dim < 3:
+        raise ValueError(
+            f"Direct ambient Gr(2, output_dim) requires output_dim >= 3 (got {output_dim}); "
+            "pass graph_embed=True or graph_embed='auto'."
+        )
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    if not use_graph:
+        if output_dim >= 2 * n_classes:
+            raw = torch.randn(output_dim, 2 * n_classes, generator=gen, dtype=dtype)
+            Q, _ = torch.linalg.qr(raw)
+            return torch.stack([Q[:, 2 * c : 2 * c + 2] for c in range(n_classes)], dim=0).to(device)
+
+        # Dispersed orthonormal frames on Gr(2, output_dim)
+        raw_frames = torch.randn(n_classes, output_dim, 2, generator=gen, dtype=dtype)
+        with torch.enable_grad():
+            M = raw_frames.clone().detach().requires_grad_(True)
+            opt = torch.optim.Adam([M], lr=0.12)
+            eye_c = torch.eye(n_classes, dtype=dtype)
+            for _ in range(120):
+                opt.zero_grad()
+                g_m = torch.einsum("cmi,cmj->cij", M, M) + 1e-6 * torch.eye(2, dtype=dtype).unsqueeze(0)
+                U = torch.einsum("cmi,cij->cmj", M, _sym2_inv_sqrt_analytic(g_m))
+                ov = (torch.einsum("ami,bmj->abij", U, U) ** 2).sum(dim=(-2, -1))
+                pot = ((ov * (1.0 - eye_c)) ** 2).sum()
+                pot.backward()
+                opt.step()
+        with torch.no_grad():
+            g_m = torch.einsum("cmi,cmj->cij", M.detach(), M.detach()) + 1e-10 * torch.eye(2, dtype=dtype).unsqueeze(0)
+            U_out = torch.einsum("cmi,cij->cmj", M.detach(), _sym2_inv_sqrt_analytic(g_m))
+            return U_out.to(device)
+
+    # Realizable graph-immersion prototypes: F_c = [I_2; M_c] in R^{(2 + output_dim) x 2}
+    raw_m = torch.randn(n_classes, output_dim, 2, generator=gen, dtype=dtype)
+    eye2_b = torch.eye(2, dtype=dtype).unsqueeze(0).expand(n_classes, 2, 2)
+    eye_c = torch.eye(n_classes, dtype=dtype)
+    with torch.enable_grad():
+        M = raw_m.clone().detach().requires_grad_(True)
+        opt = torch.optim.Adam([M], lr=0.12)
+        for _ in range(140):
+            opt.zero_grad()
+            M_norm = M * (graph_scale / torch.sqrt((M * M).sum(dim=(-2, -1), keepdim=True) + 1e-8))
+            F_c = torch.cat([eye2_b, M_norm], dim=1)
+            g_c = torch.einsum("cmi,cmj->cij", F_c, F_c)
+            U = torch.einsum("cmi,cij->cmj", F_c, _sym2_inv_sqrt_analytic(g_c))
+            ov = (torch.einsum("ami,bmj->abij", U, U) ** 2).sum(dim=(-2, -1))
+            pot = ((ov * (1.0 - eye_c)) ** 2).sum()
+            pot.backward()
+            opt.step()
+    with torch.no_grad():
+        M_norm = M.detach() * (graph_scale / torch.sqrt((M.detach() * M.detach()).sum(dim=(-2, -1), keepdim=True) + 1e-8))
+        F_c = torch.cat([eye2_b, M_norm], dim=1)
+        g_c = torch.einsum("cmi,cmj->cij", F_c, F_c)
+        U_out = torch.einsum("cmi,cij->cmj", F_c, _sym2_inv_sqrt_analytic(g_c))
+        return U_out.to(device)
+
+
+def grassmann_gauss_map_loss(
+    model: MoonsMLP,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    temperature: float = 4.0,
+    anchor_weight: float = 0.25,
+    lambda_reg: float = 0.01,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """2D-slice Grassmannian Gauss-Map loss on Gr(2, m) with use_fd toggle (1st-order FD vs. 2nd-order AD)."""
+    U, g = compute_gauss_map_frame(
+        model,
+        X,
+        frame_2d=frame_2d,
+        layer_idx=layer_idx,
+        graph_embed=graph_embed,
+        proto_ambient_dim=int(prototypes.shape[1]),
+        use_fd=use_fd,
+        h=h,
+        eps=eps,
+        params=params,
+    )
+    d2 = compute_grassmann_chordal_dist_sq(U, prototypes)
+    loss_vor = F.cross_entropy(-0.5 * temperature * d2, y)
+    loss_anc = d2.gather(1, y.unsqueeze(1)).mean()
+    det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=1e-8)
+    loss_reg = (torch.log(det_g) ** 2).mean()
+    total = loss_vor + anchor_weight * loss_anc + lambda_reg * loss_reg
+    with torch.no_grad():
+        preds = d2.argmin(dim=-1)
+        acc = (preds == y).to(X.dtype).mean().item()
+    return total, {
+        "loss_total": total.item(),
+        "loss_voronoi": loss_vor.item(),
+        "mean_chordal_d2": loss_anc.item(),
+        "geom_acc": acc,
+    }
+
+
+def grassmann_gauss_map_predict(
+    model: MoonsMLP,
+    X_eval: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Classify points X_eval by nearest Grassmannian prototype plane U^*_c on Gr(2, m)."""
+    with torch.no_grad():
+        U, _ = compute_gauss_map_frame(
+            model,
+            X_eval,
+            frame_2d=frame_2d,
+            layer_idx=layer_idx,
+            graph_embed=graph_embed,
+            proto_ambient_dim=int(prototypes.shape[1]),
+            use_fd=use_fd,
+            h=h,
+            eps=eps,
+        )
+        return compute_grassmann_chordal_dist_sq(U, prototypes).argmin(dim=-1)
+
+
+# --- 3. Plucker Bivector Loss (2D Slice on Oriented Grassmannian / Lambda^2 R^m) ---
+
+
+def compute_plucker_bivector_cos(
+    F_mat: torch.Tensor,
+    proto_frames: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Exact oriented bivector cosine via Cauchy-Binet identity without forming O(m^2) wedge tensors.
+
+    Given sample 2-frames F (N, m, 2) and oriented prototype frames F^* (C, m, 2), returns (N, C):
+        cos Theta_or(x_n, c) = det(F(x_n)^T F^*_c) / ( sqrt(det(F^T F)) sqrt(det(F^{*T} F^*)) ) in [-1, 1].
+    """
+    N, m, _ = F_mat.shape
+    pf = proto_frames.to(dtype=F_mat.dtype, device=F_mat.device)
+    C = pf.shape[0]
+    M = (F_mat.permute(0, 2, 1).reshape(N * 2, m) @ pf.permute(1, 0, 2).reshape(m, C * 2)).reshape(N, 2, C, 2)
+    det_M = M[:, 0, :, 0] * M[:, 1, :, 1] - M[:, 0, :, 1] * M[:, 1, :, 0]  # (N, C)
+
+    g = torch.einsum("nmi,nmj->nij", F_mat, F_mat)
+    det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=0.0)
+    area_f = torch.sqrt(det_g + eps * eps)  # (N,)
+
+    gp = torch.einsum("cmi,cmj->cij", pf, pf)
+    det_gp = torch.clamp(gp[:, 0, 0] * gp[:, 1, 1] - gp[:, 0, 1] * gp[:, 1, 0], min=0.0)
+    area_p = torch.sqrt(det_gp + eps * eps)  # (C,)
+
+    return det_M / (area_f[:, None] * area_p[None, :])
+
+
+def build_plucker_prototypes(
+    n_classes: int,
+    output_dim: int,
+    graph_embed: bool | Literal["auto"] = "auto",
+    graph_scale: float = 2.5,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float64,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Build C maximally dispersed unit-area oriented 2-frame prototypes F^*_c in Lambda^2 R^m.
+
+    - If graph_embed=False: m = output_dim. Supports C=2 chirality even at output_dim=2, exact
+      antipodal orientation for C=2 (cos = -1), exact mutual orthogonality when output_dim >= 2*C,
+      and repulsive Cauchy-Binet dispersion otherwise (e.g. polyhedra on S^2 when output_dim=3).
+    - If graph_embed=True (default when output_dim <= 2): m = 2 + output_dim, optimizing realizable
+      oriented graph frames [I_2; M_c] on the Klein quadric of Lambda^2 R^{2 + output_dim}.
+    """
+    if n_classes < 2:
+        raise ValueError(f"n_classes must be >= 2, got {n_classes}")
+    use_graph = (output_dim <= 2) if graph_embed == "auto" else bool(graph_embed)
+    if not use_graph and output_dim == 2 and n_classes > 2:
+        raise ValueError(
+            f"Direct ambient Lambda^2 R^2 is 1D and supports only n_classes=2 (got {n_classes}); "
+            "pass graph_embed=True or graph_embed='auto'."
+        )
+    if not use_graph and output_dim < 2:
+        raise ValueError(f"output_dim must be >= 2, got {output_dim}")
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    if not use_graph:
+        if output_dim == 2:
+            # Binary chirality: det = -1 vs det = +1
+            f0 = torch.tensor([[1.0, 0.0], [0.0, -1.0]], dtype=dtype)
+            f1 = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=dtype)
+            return torch.stack([f0, f1], dim=0).to(device)
+        if n_classes == 2:
+            raw = torch.randn(output_dim, 2, generator=gen, dtype=dtype)
+            Q, _ = torch.linalg.qr(raw)
+            return torch.stack([Q, Q[:, [1, 0]]], dim=0).to(device)
+        if output_dim >= 2 * n_classes:
+            raw = torch.randn(output_dim, 2 * n_classes, generator=gen, dtype=dtype)
+            Q, _ = torch.linalg.qr(raw)
+            return torch.stack([Q[:, 2 * c : 2 * c + 2] for c in range(n_classes)], dim=0).to(device)
+
+        raw_f = torch.randn(n_classes, output_dim, 2, generator=gen, dtype=dtype)
+        eye_c = torch.eye(n_classes, dtype=dtype)
+        with torch.enable_grad():
+            M = raw_f.clone().detach().requires_grad_(True)
+            opt = torch.optim.Adam([M], lr=0.12)
+            for _ in range(140):
+                opt.zero_grad()
+                cos_mat = compute_plucker_bivector_cos(M, M, eps=1e-6)
+                pot = (torch.exp(3.0 * cos_mat) * (1.0 - eye_c)).sum()
+                pot.backward()
+                opt.step()
+        with torch.no_grad():
+            g_m = torch.einsum("cmi,cmj->cij", M.detach(), M.detach()) + 1e-10 * torch.eye(2, dtype=dtype).unsqueeze(0)
+            F_out = torch.einsum("cmi,cij->cmj", M.detach(), _sym2_inv_sqrt_analytic(g_m))
+            return F_out.to(device)
+
+    # Realizable oriented graph-immersion frames: F_c = [I_2; M_c]
+    raw_m = torch.randn(n_classes, output_dim, 2, generator=gen, dtype=dtype)
+    eye2_b = torch.eye(2, dtype=dtype).unsqueeze(0).expand(n_classes, 2, 2)
+    eye_c = torch.eye(n_classes, dtype=dtype)
+    with torch.enable_grad():
+        M = raw_m.clone().detach().requires_grad_(True)
+        opt = torch.optim.Adam([M], lr=0.12)
+        for _ in range(150):
+            opt.zero_grad()
+            M_norm = M * (graph_scale / torch.sqrt((M * M).sum(dim=(-2, -1), keepdim=True) + 1e-8))
+            F_c = torch.cat([eye2_b, M_norm], dim=1)
+            cos_mat = compute_plucker_bivector_cos(F_c, F_c, eps=1e-6)
+            pot = (torch.exp(3.0 * cos_mat) * (1.0 - eye_c)).sum()
+            pot.backward()
+            opt.step()
+    with torch.no_grad():
+        M_norm = M.detach() * (graph_scale / torch.sqrt((M.detach() * M.detach()).sum(dim=(-2, -1), keepdim=True) + 1e-8))
+        F_c = torch.cat([eye2_b, M_norm], dim=1)
+        g_c = torch.einsum("cmi,cmj->cij", F_c, F_c)
+        det_c = torch.clamp(g_c[:, 0, 0] * g_c[:, 1, 1] - g_c[:, 0, 1] * g_c[:, 1, 0], min=1e-12)
+        F_unit = F_c / (det_c.pow(0.25))[:, None, None]
+        return F_unit.to(device)
+
+
+def plucker_bivector_loss(
+    model: MoonsMLP,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    temperature: float = 4.0,
+    anchor_weight: float = 0.25,
+    lambda_reg: float = 0.01,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """2D-slice Plucker Bivector classification loss via Cauchy-Binet with use_fd toggle."""
+    J_Q = compute_2d_slice_jacobian(
+        model, X, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, params=params
+    )
+    F_mat, _ = _lift_frame_2d(J_Q, graph_embed=graph_embed, proto_ambient_dim=int(prototypes.shape[1]))
+    cos_sim = compute_plucker_bivector_cos(F_mat, prototypes, eps=eps)
+    loss_vor = F.cross_entropy(temperature * cos_sim, y)
+    loss_anc = (1.0 - cos_sim.gather(1, y.unsqueeze(1))).mean()
+
+    g = torch.einsum("nmi,nmj->nij", F_mat, F_mat)
+    det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=1e-8)
+    loss_reg = (torch.log(det_g) ** 2).mean()
+    total = loss_vor + anchor_weight * loss_anc + lambda_reg * loss_reg
+
+    with torch.no_grad():
+        preds = cos_sim.argmax(dim=-1)
+        acc = (preds == y).to(X.dtype).mean().item()
+    return total, {
+        "loss_total": total.item(),
+        "loss_voronoi": loss_vor.item(),
+        "mean_plucker_cos": cos_sim.gather(1, y.unsqueeze(1)).mean().item(),
+        "geom_acc": acc,
+    }
+
+
+def plucker_bivector_predict(
+    model: MoonsMLP,
+    X_eval: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Classify points X_eval by maximum Cauchy-Binet oriented bivector cosine."""
+    with torch.no_grad():
+        J_Q = compute_2d_slice_jacobian(
+            model, X_eval, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h
+        )
+        F_mat, _ = _lift_frame_2d(J_Q, graph_embed=graph_embed, proto_ambient_dim=int(prototypes.shape[1]))
+        return compute_plucker_bivector_cos(F_mat, prototypes, eps=eps).argmax(dim=-1)
+
+
 def compute_sketched_param_subspaces(
     model: MoonsMLP,
     X: torch.Tensor,
@@ -2318,3 +3468,837 @@ def sketched_param_subspace_predict(
             W_cls = W_cls / torch.sqrt((W_cls * W_cls).sum(dim=(-2, -1), keepdim=True) + 1e-8)
             scores_acc += (torch.einsum("nar,cbr->ncab", W_eval, W_cls) ** 2).sum(dim=(-2, -1))
         return scores_acc.argmax(dim=-1)
+
+
+# =============================================================================
+# Vision Benchmarks: CIFAR-100 Loader & Smooth Convolutional Network
+# =============================================================================
+
+
+class SimpleCifarCNN(nn.Module):
+    """Smooth, per-sample-independent CNN for 3x32x32 images (GroupNorm + GELU + AvgPool).
+
+    Uses GroupNorm rather than BatchNorm so 3N batched FD passes have zero batch cross-talk
+    and exact 2nd-order vmap(jacfwd) 2D-slice differentiation works without stateful buffers.
+    """
+
+    def __init__(
+        self,
+        out_dim: int = 100,
+        channels: Sequence[int] = (32, 64, 128),
+        num_groups: int = 8,
+        seed: int = 42,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        if len(channels) != 3:
+            raise ValueError(f"channels must be a 3-tuple (c1, c2, c3), got {channels}")
+        torch.manual_seed(seed)
+        c1, c2, c3 = [int(c) for c in channels]
+        g1 = min(num_groups, c1)
+        g2 = min(num_groups, c2)
+        g3 = min(num_groups, c3)
+        self.out_dim = int(out_dim)
+        self.channels = (c1, c2, c3)
+
+        self.features = nn.Sequential(
+            nn.Conv2d(3, c1, kernel_size=3, padding=1, dtype=dtype),
+            nn.GroupNorm(g1, c1, dtype=dtype),
+            nn.GELU(),
+            nn.Conv2d(c1, c1, kernel_size=3, stride=2, padding=1, dtype=dtype),
+            nn.GroupNorm(g1, c1, dtype=dtype),
+            nn.GELU(),
+            nn.Conv2d(c1, c2, kernel_size=3, padding=1, dtype=dtype),
+            nn.GroupNorm(g2, c2, dtype=dtype),
+            nn.GELU(),
+            nn.Conv2d(c2, c2, kernel_size=3, stride=2, padding=1, dtype=dtype),
+            nn.GroupNorm(g2, c2, dtype=dtype),
+            nn.GELU(),
+            nn.Conv2d(c2, c3, kernel_size=3, padding=1, dtype=dtype),
+            nn.GroupNorm(g3, c3, dtype=dtype),
+            nn.GELU(),
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+        )
+        self.head = nn.Linear(c3, self.out_dim, dtype=dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim == 2:
+            x = x.reshape(x.shape[0], 3, 32, 32)
+        return self.head(self.features(x))
+
+
+def get_cifar100_dataset(
+    data_dir: str | Any = None,
+    n_train: int | None = None,
+    n_test: int | None = None,
+    seed: int = 42,
+    dtype: torch.dtype = torch.float32,
+    device: str | torch.device = "cpu",
+    return_meta: bool = False,
+) -> tuple[Any, ...]:
+    """Download (if needed) and load the official CIFAR-100 dataset as standardized (N, 3, 32, 32) tensors.
+
+    Uses only Python stdlib (urllib, tarfile, pickle) with no torchvision dependency, caching the
+    extracted archive under ~/.cache/diffgeom/cifar-100-python by default.
+    """
+    import pickle
+    import tarfile
+    import urllib.request
+    from pathlib import Path
+
+    root = Path.home() / ".cache" / "diffgeom" if data_dir is None else Path(data_dir)
+    extracted_dir = root / "cifar-100-python"
+    tar_path = root / "cifar-100-python.tar.gz"
+    if not (extracted_dir / "train").exists() or not (extracted_dir / "test").exists():
+        root.mkdir(parents=True, exist_ok=True)
+        url = "https://www.cs.toronto.edu/~kriz/cifar-100-python.tar.gz"
+        if not tar_path.exists():
+            urllib.request.urlretrieve(url, tar_path)
+        with tarfile.open(tar_path, "r:gz") as tf:
+            tf.extractall(root, filter="data")
+
+    with open(extracted_dir / "train", "rb") as f:
+        tr_dict = pickle.load(f, encoding="bytes")
+    with open(extracted_dir / "test", "rb") as f:
+        te_dict = pickle.load(f, encoding="bytes")
+    with open(extracted_dir / "meta", "rb") as f:
+        meta_dict = pickle.load(f, encoding="bytes")
+
+    x_tr = tr_dict[b"data"].reshape(-1, 3, 32, 32).astype(np.float32) / 255.0
+    y_tr = np.array(tr_dict[b"fine_labels"], dtype=np.int64)
+    y_tr_c = np.array(tr_dict[b"coarse_labels"], dtype=np.int64)
+    x_te = te_dict[b"data"].reshape(-1, 3, 32, 32).astype(np.float32) / 255.0
+    y_te = np.array(te_dict[b"fine_labels"], dtype=np.int64)
+
+    fine_to_coarse = np.zeros(100, dtype=np.int64)
+    for f_lbl, c_lbl in zip(y_tr, y_tr_c):
+        fine_to_coarse[f_lbl] = c_lbl
+
+    # Standard CIFAR-100 channel normalization
+    mean = np.array([0.5071, 0.4867, 0.4408], dtype=np.float32)[None, :, None, None]
+    std = np.array([0.2675, 0.2565, 0.2761], dtype=np.float32)[None, :, None, None]
+    x_tr = (x_tr - mean) / std
+    x_te = (x_te - mean) / std
+
+    rng = np.random.RandomState(seed)
+
+    def _stratified_subset(x_arr: np.ndarray, y_arr: np.ndarray, n_keep: int | None) -> tuple[np.ndarray, np.ndarray]:
+        if n_keep is None or n_keep >= len(y_arr):
+            return x_arr, y_arr
+        n_cls = int(y_arr.max()) + 1
+        per_cls = max(n_keep // n_cls, 1)
+        chosen = []
+        for c in range(n_cls):
+            idx_c = np.flatnonzero(y_arr == c)
+            rng.shuffle(idx_c)
+            chosen.append(idx_c[:per_cls])
+        idx_all = np.concatenate(chosen)
+        rng.shuffle(idx_all)
+        return x_arr[idx_all[:n_keep]], y_arr[idx_all[:n_keep]]
+
+    x_tr, y_tr = _stratified_subset(x_tr, y_tr, n_train)
+    x_te, y_te = _stratified_subset(x_te, y_te, n_test)
+
+    X_train = torch.tensor(x_tr, dtype=dtype, device=device)
+    y_train = torch.tensor(y_tr, dtype=torch.long, device=device)
+    X_test = torch.tensor(x_te, dtype=dtype, device=device)
+    y_test = torch.tensor(y_te, dtype=torch.long, device=device)
+    if return_meta:
+        fine_names = [s.decode("utf-8") for s in meta_dict[b"fine_label_names"]]
+        coarse_names = [s.decode("utf-8") for s in meta_dict[b"coarse_label_names"]]
+        return X_train, y_train, X_test, y_test, {
+            "fine_names": fine_names,
+            "coarse_names": coarse_names,
+            "fine_to_coarse": torch.tensor(fine_to_coarse, dtype=torch.long, device=device),
+        }
+    return X_train, y_train, X_test, y_test
+
+
+# =============================================================================
+# Remaining 2D-Slice Geometric Losses:
+# Gaussian Curvature, Beltrami/Conformal Shear, Spectral Eccentricity,
+# and Discrete Gauss-Map Turning (Pairwise Extrinsic Curvature)
+# =============================================================================
+
+
+def compute_2d_slice_curvature(
+    model: nn.Module,
+    X: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    use_fd: bool = True,
+    h: float = 2e-2,
+    eps: float = 1e-8,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 2D-slice graph metric g = I_2 + J_Q^T J_Q and exact Gaussian curvature K via Gauss's equation.
+
+    Supports arbitrary nn.Module models and arbitrary input tensor shapes (N, *in_shape):
+    - use_fd=True: 7-point central stencil along Q_0 (7N forward pass, pure 1st-order AD wrt theta).
+    - use_fd=False: exact 2nd-order jacfwd(jacfwd) along u in R^2 -> Phi(x + u_1 q_1 + u_2 q_2) (3rd-order AD).
+    """
+    N = X.shape[0]
+    in_shape = X.shape[1:]
+    d0 = math.prod(in_shape)
+    q_frame = compute_canonical_2frame(X) if frame_2d is None else frame_2d.to(dtype=X.dtype, device=X.device)
+    if q_frame.shape != (d0, 2):
+        raise ValueError(f"frame_2d must have shape ({d0}, 2), got {tuple(q_frame.shape)}")
+    q_dirs = q_frame.T.reshape(2, *in_shape)
+
+    if use_fd:
+        s1 = h * q_dirs[0]
+        s2 = h * q_dirs[1]
+        s12 = s1 + s2
+        X_7N = torch.cat([X, X + s1, X - s1, X + s2, X - s2, X + s12, X - s12], dim=0)
+        Z_all = _eval_model_layer_batch(model, X_7N, layer_idx=layer_idx, params=params).reshape(7, N, -1)
+        z0, zp1, zm1, zp2, zm2, zp12, zm12 = (
+            Z_all[0], Z_all[1], Z_all[2], Z_all[3], Z_all[4], Z_all[5], Z_all[6],
+        )
+        d1 = (zp1 - zm1) / (2.0 * h)
+        d2 = (zp2 - zm2) / (2.0 * h)
+        h11 = (zp1 - 2.0 * z0 + zm1) / (h * h)
+        h22 = (zp2 - 2.0 * z0 + zm2) / (h * h)
+        h12 = (zp12 - zp1 - zp2 + 2.0 * z0 - zm1 - zm2 + zm12) / (2.0 * h * h)
+
+        J = torch.stack([d1, d2], dim=-1)  # (N, d_out, 2)
+        eye2 = torch.eye(2, dtype=X.dtype, device=X.device).unsqueeze(0)
+        g = eye2 + torch.einsum("nai,naj->nij", J, J)
+        det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=eps)
+        g_inv = (
+            torch.stack(
+                [
+                    torch.stack([g[:, 1, 1], -g[:, 0, 1]], dim=-1),
+                    torch.stack([-g[:, 1, 0], g[:, 0, 0]], dim=-1),
+                ],
+                dim=-2,
+            )
+            / det_g[:, None, None]
+        )
+        gamma_11 = torch.einsum("nai,na->ni", J, h11)
+        gamma_22 = torch.einsum("nai,na->ni", J, h22)
+        gamma_12 = torch.einsum("nai,na->ni", J, h12)
+        r_ext = (h11 * h22).sum(-1) - (h12 * h12).sum(-1)
+        r_conn = torch.einsum("ni,nij,nj->n", gamma_12, g_inv, gamma_12) - torch.einsum(
+            "ni,nij,nj->n", gamma_11, g_inv, gamma_22
+        )
+        return g, (r_ext + r_conn) / det_g
+
+    if isinstance(model, MoonsMLP) and layer_idx is not None:
+        phi_single = _make_single_point_layer_fn(model, int(layer_idx), params=params)
+    else:
+        p_dict = dict(model.named_parameters()) if params is None else params
+        buffers = dict(model.named_buffers())
+
+        def phi_single(x_single: torch.Tensor) -> torch.Tensor:
+            return functional_call(model, (p_dict, buffers), (x_single.unsqueeze(0),)).squeeze(0)
+
+    u0 = torch.zeros(2, dtype=X.dtype, device=X.device)
+    eye2 = torch.eye(2, dtype=X.dtype, device=X.device)
+
+    def single_curv(x_single: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def phi_slice(u: torch.Tensor) -> torch.Tensor:
+            return phi_single(x_single + u[0] * q_dirs[0] + u[1] * q_dirs[1])
+
+        j_fn = jacfwd(phi_slice)
+        h_fn = jacfwd(j_fn)
+        J = j_fn(u0)  # (d_out, 2)
+        H = h_fn(u0)  # (d_out, 2, 2)
+        g = eye2 + J.T @ J
+        det_g = torch.clamp(g[0, 0] * g[1, 1] - g[0, 1] * g[1, 0], min=eps)
+        g_inv = torch.stack([torch.stack([g[1, 1], -g[0, 1]]), torch.stack([-g[1, 0], g[0, 0]])]) / det_g
+        gamma_11 = J.T @ H[:, 0, 0]
+        gamma_22 = J.T @ H[:, 1, 1]
+        gamma_12 = J.T @ H[:, 0, 1]
+        r_ext = torch.dot(H[:, 0, 0], H[:, 1, 1]) - torch.dot(H[:, 0, 1], H[:, 0, 1])
+        r_conn = torch.dot(gamma_12, g_inv @ gamma_12) - torch.dot(gamma_11, g_inv @ gamma_22)
+        return g, (r_ext + r_conn) / det_g
+
+    return vmap(single_curv)(X)
+
+
+# --- Conformal / Beltrami Shear Loss (Poincare Disk D or Product Disk D^K) ---
+
+
+def compute_beltrami_coeff(
+    g: torch.Tensor,
+    eps: float = 1e-8,
+    max_norm: float = 0.96,
+) -> torch.Tensor:
+    """Compute complex Beltrami differential mu = (mu_r, mu_i) in the Poincare disk D from (..., 2, 2) metrics g.
+
+    Strictly invariant under both E(d_L) output rigid motions and local conformal rescalings g -> lambda(x) g:
+        mu(x) = (g_11 - g_22 + 2 i g_12) / (g_11 + g_22 + 2 sqrt(det g)).
+    """
+    g00 = g[..., 0, 0]
+    g11 = g[..., 1, 1]
+    g01 = g[..., 0, 1]
+    det = torch.clamp(g00 * g11 - g01 * g01, min=eps * eps)
+    denom = torch.clamp(g00 + g11 + 2.0 * torch.sqrt(det), min=eps)
+    mu = torch.stack([(g00 - g11) / denom, (2.0 * g01) / denom], dim=-1)
+    norm = torch.sqrt((mu * mu).sum(dim=-1, keepdim=True) + 1e-12)
+    scale = torch.clamp(max_norm / norm, max=1.0)
+    return mu * scale
+
+
+def compute_poincare_dist_sq(
+    mu: torch.Tensor,
+    prototypes: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Exact squared Poincare-disk hyperbolic distance d_H^2(mu, mu^*_c) on D (2D) or D^K (3D)."""
+    p = prototypes.to(dtype=mu.dtype, device=mu.device)
+    if mu.ndim == 2 and p.ndim == 2:
+        diff_sq = ((mu[:, None, :] - p[None, :, :]) ** 2).sum(dim=-1)  # (N, C)
+        m_sq = torch.clamp(1.0 - (mu * mu).sum(dim=-1), min=eps)  # (N,)
+        p_sq = torch.clamp(1.0 - (p * p).sum(dim=-1), min=eps)  # (C,)
+        cosh_d = 1.0 + 2.0 * diff_sq / (m_sq[:, None] * p_sq[None, :])
+        d = torch.log(cosh_d + torch.sqrt(torch.clamp(cosh_d * cosh_d - 1.0, min=0.0) + 1e-10))
+        return d * d
+
+    if mu.ndim == 3 and p.ndim == 3:
+        diff_sq = ((mu[:, None, :, :] - p[None, :, :, :]) ** 2).sum(dim=-1)  # (N, C, K)
+        m_sq = torch.clamp(1.0 - (mu * mu).sum(dim=-1), min=eps)  # (N, K)
+        p_sq = torch.clamp(1.0 - (p * p).sum(dim=-1), min=eps)  # (C, K)
+        cosh_d = 1.0 + 2.0 * diff_sq / (m_sq[:, None, :] * p_sq[None, :, :])
+        d = torch.log(cosh_d + torch.sqrt(torch.clamp(cosh_d * cosh_d - 1.0, min=0.0) + 1e-10))
+        return (d * d).sum(dim=-1)  # (N, C)
+
+    raise ValueError(f"Unsupported shapes for mu {tuple(mu.shape)} and prototypes {tuple(p.shape)}")
+
+
+def build_beltrami_prototypes(
+    n_classes: int,
+    radius: float = 0.65,
+    n_fibers: int = 1,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float64,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Build C maximally dispersed Beltrami prototypes on D (n_fibers=1) or product disk D^K (n_fibers>1)."""
+    if n_classes < 2:
+        raise ValueError(f"n_classes must be >= 2, got {n_classes}")
+    if n_fibers == 1:
+        angles = [2.0 * math.pi * c / n_classes for c in range(n_classes)]
+        pts = [[radius * math.cos(a), radius * math.sin(a)] for a in angles]
+        return torch.tensor(pts, dtype=dtype, device=device)
+
+    dim_tan = 2 * n_fibers
+    with torch.no_grad():
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        if n_classes <= dim_tan + 1:
+            centered = torch.eye(n_classes, dtype=dtype) - (1.0 / float(n_classes))
+            u_svd, _, _ = torch.linalg.svd(centered, full_matrices=False)
+            simp = u_svd[:, : n_classes - 1] * math.sqrt(float(n_classes) / float(n_classes - 1))
+            V = torch.zeros(n_classes, dim_tan, dtype=dtype)
+            V[:, : n_classes - 1] = simp
+            q_bal, _ = torch.linalg.qr(torch.randn(dim_tan, dim_tan, generator=gen, dtype=dtype))
+            V = V @ q_bal.T
+        else:
+            V = F.normalize(torch.randn(n_classes, dim_tan, generator=gen, dtype=dtype), dim=-1)
+            for _ in range(80):
+                dist_sq = torch.clamp(2.0 - 2.0 * (V @ V.T), min=1e-5)
+                dist_sq.fill_diagonal_(100.0)
+                inv_d4 = 1.0 / (dist_sq * dist_sq)
+                inv_d4.fill_diagonal_(0.0)
+                grad_v = inv_d4 @ V - inv_d4.sum(dim=-1, keepdim=True) * V
+                step_dir = grad_v / torch.clamp(grad_v.norm(dim=-1, keepdim=True), min=1e-12)
+                V = F.normalize(V - 0.08 * step_dir, dim=-1)
+
+        V_fib = V.reshape(n_classes, n_fibers, 2) * math.sqrt(float(n_fibers))
+        norms = torch.sqrt((V_fib * V_fib).sum(dim=-1, keepdim=True) + 1e-12)
+        mu_out = (radius * torch.tanh(norms)) * (V_fib / norms)
+        return mu_out.to(dtype=dtype, device=device)
+
+
+def _compute_beltrami_for_prototypes(
+    model: nn.Module,
+    X: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if prototypes.ndim == 2:
+        g = compute_2d_slice_metric(
+            model, X, frame_2d=frame_2d, layer_idx=layer_idx, metric_mode="euclidean", eps=eps, use_fd=use_fd, h=h, params=params
+        )
+        return compute_beltrami_coeff(g), g
+    if prototypes.ndim == 3:
+        k_fib = prototypes.shape[1]
+        J_Q = compute_2d_slice_jacobian(
+            model, X, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, params=params
+        )
+        N, d_out, _ = J_Q.shape
+        if d_out % k_fib != 0:
+            raise ValueError(f"Output dim {d_out} must be divisible by n_fibers={k_fib}")
+        J_f = J_Q.reshape(N, k_fib, d_out // k_fib, 2)
+        eye2 = torch.eye(2, dtype=X.dtype, device=X.device)[None, None, :, :]
+        g = torch.einsum("nkai,nkaj->nkij", J_f, J_f) + eps * eye2
+        return compute_beltrami_coeff(g), g
+    raise ValueError(f"prototypes must have shape (C, 2) or (C, K, 2), got {tuple(prototypes.shape)}")
+
+
+def beltrami_shear_loss(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    temperature: float = 1.5,
+    anchor_weight: float = 0.08,
+    lambda_reg: float = 0.005,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """2D-slice Conformal / Beltrami Shear classification loss on Poincare disk D or D^K with use_fd toggle."""
+    mu, g = _compute_beltrami_for_prototypes(
+        model, X, prototypes, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, eps=eps, params=params
+    )
+    d2 = compute_poincare_dist_sq(mu, prototypes)
+    loss_vor = F.cross_entropy(-0.5 * temperature * d2, y)
+    loss_anc = d2.gather(1, y.unsqueeze(1)).mean()
+    det_g = torch.clamp(g[..., 0, 0] * g[..., 1, 1] - g[..., 0, 1] * g[..., 1, 0], min=1e-8)
+    loss_reg = (torch.log(det_g) ** 2).mean()
+    total = loss_vor + anchor_weight * loss_anc + lambda_reg * loss_reg
+    with torch.no_grad():
+        preds = d2.argmin(dim=-1)
+        acc = (preds == y).to(X.dtype).mean().item()
+    return total, {
+        "loss_total": total.item(),
+        "loss_voronoi": loss_vor.item(),
+        "mean_poincare_d2": loss_anc.item(),
+        "geom_acc": acc,
+    }
+
+
+def beltrami_shear_predict(
+    model: nn.Module,
+    X_eval: torch.Tensor,
+    prototypes: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Classify points X_eval by nearest Poincare-disk Beltrami prototype."""
+    with torch.no_grad():
+        mu, _ = _compute_beltrami_for_prototypes(
+            model, X_eval, prototypes, frame_2d=frame_2d, layer_idx=layer_idx, use_fd=use_fd, h=h, eps=eps
+        )
+        return compute_poincare_dist_sq(mu, prototypes).argmin(dim=-1)
+
+
+# --- Spectral Eccentricity Loss (Frame-Rotation-Invariant log(lambda_1 / lambda_2)) ---
+
+
+def compute_spectral_eccentricity(g: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Compute frame-rotation-invariant spectral eccentricity log(lambda_1 / lambda_2) >= 0 from (N, 2, 2) g."""
+    tr = torch.clamp(g[:, 0, 0] + g[:, 1, 1], min=2.0 * eps)
+    det = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=eps * eps)
+    u = torch.clamp(tr / (2.0 * torch.sqrt(det)), min=1.0)
+    return 2.0 * torch.log(u + torch.sqrt(torch.clamp(u * u - 1.0, min=0.0) + 1e-10))
+
+
+def spectral_eccentricity_loss(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    margin: float = 0.40,
+    base_offset: float = 0.25,
+    beta_hinge: float = 4.0,
+    lambda_vol: float = 0.01,
+    eps: float = 1e-6,
+    n_classes: int | None = None,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """2D-slice O(2)-invariant spectral eccentricity log(lambda_1/lambda_2) band loss with use_fd toggle."""
+    g = compute_2d_slice_metric(
+        model, X, frame_2d=frame_2d, layer_idx=layer_idx, metric_mode=metric_mode, eps=eps, use_fd=use_fd, h=h, params=params
+    )
+    psi_ecc = compute_spectral_eccentricity(g)
+    c_total = max(2, (int(y.max().item()) + 1 if y.numel() > 0 else 2) if n_classes is None else n_classes)
+    shift = base_offset + margin * float(c_total - 1)
+    loss_band, preds, _ = _scalar_geometric_margin_loss_and_weights(
+        psi_ecc - shift, y, margin=margin, beta_hinge=beta_hinge, n_classes=c_total
+    )
+    det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=1e-8)
+    loss_vol = (torch.log(det_g) ** 2).mean()
+    total = loss_band + lambda_vol * loss_vol
+    with torch.no_grad():
+        acc = (preds == y).to(X.dtype).mean().item()
+    return total, {"loss_total": total.item(), "mean_ecc": psi_ecc.mean().item(), "geom_acc": acc}
+
+
+def spectral_eccentricity_predict(
+    model: nn.Module,
+    X_eval: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    margin: float = 0.40,
+    base_offset: float = 0.25,
+    eps: float = 1e-6,
+    n_classes: int = 2,
+) -> torch.Tensor:
+    """Classify points X_eval from their frame-invariant spectral eccentricity log(lambda_1 / lambda_2)."""
+    with torch.no_grad():
+        g = compute_2d_slice_metric(
+            model, X_eval, frame_2d=frame_2d, layer_idx=layer_idx, metric_mode=metric_mode, eps=eps, use_fd=use_fd, h=h
+        )
+        psi_ecc = compute_spectral_eccentricity(g)
+        shift = base_offset + margin * float(n_classes - 1)
+        return scalar_geometric_predict(psi_ecc - shift, n_classes=n_classes, margin=margin)
+
+
+# --- Discrete Gauss-Map Turning / Extrinsic Curvature Loss (Prototype-Free, S_C-Symmetric) ---
+
+
+def discrete_gauss_turning_loss(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    temperature: float = 10.0,
+    flat_weight: float = 0.25,
+    lambda_reg: float = 0.002,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Prototype-free, S_C-symmetric discrete extrinsic curvature (Gauss-map turning) loss at 1st spatial order.
+
+    Computes pairwise Grassmannian turning T_ij = 2 - ||U(x_i)^T U(x_j)||_F^2 across the mini-batch:
+    flattens intra-class tangent planes (T_ij -> 0) while creasing cross-class boundaries (T_ij -> 2)
+    via supervised contrastive Grassmannian turning (InfoNCE) + explicit intra-class flattening.
+    """
+    U, g = compute_gauss_map_frame(
+        model, X, frame_2d=frame_2d, layer_idx=layer_idx, graph_embed=graph_embed, use_fd=use_fd, h=h, eps=eps, params=params
+    )
+    N = X.shape[0]
+    T_mat = compute_grassmann_chordal_dist_sq(U, U)  # (N, N) in [0, 2]
+    eye_n = torch.eye(N, dtype=torch.bool, device=X.device)
+    same_mask = (y[:, None] == y[None, :]) & (~eye_n)
+    diff_mask = y[:, None] != y[None, :]
+
+    logits = -0.5 * temperature * T_mat
+    logits = logits.masked_fill(eye_n, -1e9)
+    log_prob = logits - torch.logsumexp(logits, dim=-1, keepdim=True)
+
+    pos_counts = same_mask.sum(dim=-1)
+    valid = pos_counts > 0
+    if valid.any():
+        pos_log_prob = (log_prob * same_mask.to(X.dtype)).sum(dim=-1)[valid] / pos_counts[valid].to(X.dtype)
+        loss_contrast = -pos_log_prob.mean()
+        loss_flat = (T_mat * same_mask.to(X.dtype)).sum() / torch.clamp(same_mask.to(X.dtype).sum(), min=1.0)
+    else:
+        loss_contrast = torch.zeros((), dtype=X.dtype, device=X.device)
+        loss_flat = torch.zeros((), dtype=X.dtype, device=X.device)
+
+    det_g = torch.clamp(g[:, 0, 0] * g[:, 1, 1] - g[:, 0, 1] * g[:, 1, 0], min=1e-8)
+    loss_reg = (torch.log(det_g) ** 2).mean()
+    total = loss_contrast + flat_weight * loss_flat + lambda_reg * loss_reg
+
+    with torch.no_grad():
+        mean_same = loss_flat.item()
+        mean_diff = (T_mat * diff_mask.to(X.dtype)).sum().item() / max(diff_mask.to(X.dtype).sum().item(), 1.0)
+        nn_idx = T_mat.masked_fill(eye_n, 1e9).argmin(dim=-1)
+        nn_acc = (y[nn_idx] == y).to(X.dtype).mean().item()
+
+    return total, {
+        "loss_total": total.item(),
+        "mean_same_turn": mean_same,
+        "mean_diff_turn": mean_diff,
+        "geom_acc": nn_acc,
+    }
+
+
+def fit_grassmann_class_centroids(
+    model: nn.Module,
+    X_ref: torch.Tensor,
+    y_ref: torch.Tensor,
+    n_classes: int,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    batch_size: int = 256,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fit exact chordal Frechet-mean 2-planes U^*_c in Gr(2, m) for each class c from training anchors."""
+    with torch.no_grad():
+        U_probe, _ = compute_gauss_map_frame(
+            model, X_ref[:2], frame_2d=frame_2d, layer_idx=layer_idx, graph_embed=graph_embed, use_fd=use_fd, h=h, eps=eps
+        )
+        m_dim = U_probe.shape[1]
+        P_accum = torch.zeros(n_classes, m_dim, m_dim, dtype=X_ref.dtype, device=X_ref.device)
+        counts = torch.zeros(n_classes, dtype=X_ref.dtype, device=X_ref.device)
+        for i in range(0, X_ref.shape[0], batch_size):
+            xb = X_ref[i : i + batch_size]
+            yb = y_ref[i : i + batch_size]
+            Ub, _ = compute_gauss_map_frame(
+                model, xb, frame_2d=frame_2d, layer_idx=layer_idx, graph_embed=graph_embed, use_fd=use_fd, h=h, eps=eps
+            )
+            Pb = torch.einsum("nmi,nki->nmk", Ub, Ub)  # (B, m, m)
+            P_accum.index_add_(0, yb, Pb)
+            counts.scatter_add_(0, yb, torch.ones_like(yb, dtype=X_ref.dtype))
+
+        centroids = []
+        for c in range(n_classes):
+            if counts[c].item() > 0:
+                _, evecs = torch.linalg.eigh(P_accum[c] / counts[c])
+                centroids.append(evecs[:, -2:])
+            else:
+                centroids.append(torch.eye(m_dim, 2, dtype=X_ref.dtype, device=X_ref.device))
+        return torch.stack(centroids, dim=0)  # (C, m, 2)
+
+
+def discrete_gauss_turning_predict(
+    model: nn.Module,
+    X_eval: torch.Tensor,
+    centroids: torch.Tensor,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    graph_embed: bool | Literal["auto"] = "auto",
+    use_fd: bool = True,
+    h: float = 1e-3,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Classify X_eval by minimum Grassmannian chordal turning to class Frechet-mean 2-planes."""
+    with torch.no_grad():
+        U, _ = compute_gauss_map_frame(
+            model,
+            X_eval,
+            frame_2d=frame_2d,
+            layer_idx=layer_idx,
+            graph_embed=graph_embed,
+            proto_ambient_dim=int(centroids.shape[1]),
+            use_fd=use_fd,
+            h=h,
+            eps=eps,
+        )
+        return compute_grassmann_chordal_dist_sq(U, centroids).argmin(dim=-1)
+
+
+# --- Hybrid 0th-Order Cross-Entropy + 1st/2nd-Order Geometric Auxiliary Losses ---
+
+
+def hybrid_ce_bw_flatness_loss(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    prototypes: torch.Tensor,
+    n_classes: int,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    metric_mode: MetricMode = "euclidean",
+    use_fd: bool = True,
+    h_flat: float = 2e-2,
+    bw_weight: float = 0.20,
+    flatness_weight: float = 0.05,
+    temperature: float | None = None,
+    anchor_weight: float | None = None,
+    label_smoothing: float = 0.10,
+    barycenter_weight: float = 0.0,
+    slice_jitter: float = 0.15,
+    pca_basis: torch.Tensor | None = None,
+    random_slice_sign: bool = True,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Hybrid Cross-Entropy + Bures-Wasserstein + 5N directional flatness loss (1N CE inference).
+
+    Expects model outputs of width ``n_classes + 2 * K`` (split linear head off the shared backbone):
+    ``z[:, :n_classes]`` provides 0th-order classification logits while ``z[:, n_classes:]`` receives
+    Bures-Wasserstein SPD metric supervision and 5N central-difference flatness regularization in a
+    single fused 5N pass (preserving exact 1N inference cost at test time via ``z[:, :n_classes]``).
+    """
+    N = X.shape[0]
+    k_fib = int(prototypes.shape[1]) if prototypes.ndim == 4 else 1
+    t_eff = (20.0 / math.sqrt(float(k_fib))) if temperature is None else float(temperature)
+    a_eff = (0.64 / float(k_fib)) if anchor_weight is None else float(anchor_weight)
+
+    q_base = compute_canonical_2frame(X) if frame_2d is None else frame_2d.to(dtype=X.dtype, device=X.device)
+    if slice_jitter > 0.0 or random_slice_sign:
+        frame_eff = sample_stiefel_2frame(
+            q_base,
+            pca_basis=pca_basis,
+            slice_jitter=slice_jitter,
+            random_sign=random_slice_sign,
+            generator=generator,
+        )
+    else:
+        frame_eff = q_base
+
+    if use_fd:
+        in_shape = X.shape[1:]
+        q_dirs = frame_eff.T.reshape(2, *in_shape)
+        s1 = h_flat * q_dirs[0]
+        s2 = h_flat * q_dirs[1]
+        X_5N = torch.cat([X, X + s1, X - s1, X + s2, X - s2], dim=0)
+        Z_all = _eval_model_layer_batch(model, X_5N, layer_idx=layer_idx, params=params).reshape(5, N, -1)
+        z0, zp1, zm1, zp2, zm2 = Z_all[0], Z_all[1], Z_all[2], Z_all[3], Z_all[4]
+        z_ce = z0[:, :n_classes]
+        d1_bw = (zp1[:, n_classes:] - zm1[:, n_classes:]) / (2.0 * h_flat)
+        d2_bw = (zp2[:, n_classes:] - zm2[:, n_classes:]) / (2.0 * h_flat)
+        J_bw = torch.stack([d1_bw, d2_bw], dim=-1)
+        h11_bw = (zp1[:, n_classes:] - 2.0 * z0[:, n_classes:] + zm1[:, n_classes:]) / (h_flat * h_flat)
+        h22_bw = (zp2[:, n_classes:] - 2.0 * z0[:, n_classes:] + zm2[:, n_classes:]) / (h_flat * h_flat)
+        loss_flat = 0.5 * (h11_bw.pow(2).mean() + h22_bw.pow(2).mean())
+    else:
+        z_full = _eval_model_layer_batch(model, X, layer_idx=layer_idx, params=params)
+        z_ce = z_full[:, :n_classes]
+        J_bw = compute_2d_slice_jacobian(
+            model, X, frame_2d=frame_eff, layer_idx=layer_idx, use_fd=False, params=params
+        )[:, n_classes:, :]
+        loss_flat = torch.zeros((), dtype=X.dtype, device=X.device)
+
+    loss_ce = F.cross_entropy(z_ce, y)
+    g_bw = _jacobian_to_bw_metric(J_bw, prototypes, metric_mode=metric_mode, eps=eps)
+    loss_bw, bw_metrics = bures_wasserstein_loss_from_metric(
+        g_bw,
+        y,
+        prototypes,
+        temperature=t_eff,
+        anchor_weight=a_eff,
+        label_smoothing=label_smoothing,
+        barycenter_weight=barycenter_weight,
+        generator=generator,
+    )
+    total = loss_ce + float(bw_weight) * loss_bw + float(flatness_weight) * loss_flat
+
+    with torch.no_grad():
+        ce_acc = (z_ce.argmax(dim=-1) == y).to(X.dtype).mean().item()
+    return total, {
+        "loss_total": total.item(),
+        "loss_ce": loss_ce.item(),
+        "loss_bw": loss_bw.item(),
+        "loss_flatness": loss_flat.item(),
+        "ce_acc": ce_acc,
+        "geom_acc": bw_metrics["geom_acc"],
+    }
+
+
+def hybrid_ce_gauss_beltrami_loss(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    grass_prototypes: torch.Tensor,
+    beltrami_prototypes: torch.Tensor,
+    n_classes: int,
+    frame_2d: torch.Tensor | None = None,
+    layer_idx: int | None = None,
+    use_fd: bool = True,
+    h: float = 1e-3,
+    geom_weight: float = 0.35,
+    grass_temp: float = 14.0,
+    grass_anchor: float = 0.10,
+    beltrami_temp: float = 0.40,
+    beltrami_anchor: float = 0.02,
+    lambda_reg: float = 0.001,
+    slice_jitter: float = 0.15,
+    pca_basis: torch.Tensor | None = None,
+    random_slice_sign: bool = True,
+    eps: float = 1e-6,
+    params: dict[str, torch.Tensor] | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Hybrid Cross-Entropy + Grassmannian Gauss-Map + Beltrami Shear loss (1N CE inference).
+
+    Expects model outputs of width ``n_classes + m_grass + 4 * K_belt`` off the shared backbone:
+    ``z[:, :n_classes]`` provides 0th-order classification logits, ``z[:, n_classes:n_classes+m_grass]``
+    shapes the scale-invariant Grassmannian Gauss map on Gr(2, m_grass), and the trailing ``4 * K_belt``
+    outputs shape scale-invariant conformal Beltrami shear on D^{K_belt}—all in a single fused 3N pass.
+    """
+    N = X.shape[0]
+    m_grass = int(grass_prototypes.shape[1])
+    k_belt = int(beltrami_prototypes.shape[1]) if beltrami_prototypes.ndim == 3 else 1
+
+    q_base = compute_canonical_2frame(X) if frame_2d is None else frame_2d.to(dtype=X.dtype, device=X.device)
+    if slice_jitter > 0.0 or random_slice_sign:
+        frame_eff = sample_stiefel_2frame(
+            q_base,
+            pca_basis=pca_basis,
+            slice_jitter=slice_jitter,
+            random_sign=random_slice_sign,
+            generator=generator,
+        )
+    else:
+        frame_eff = q_base
+
+    if use_fd:
+        in_shape = X.shape[1:]
+        q_dirs = frame_eff.T.reshape(2, *in_shape)
+        X_3N = torch.cat([X, X + h * q_dirs[0], X + h * q_dirs[1]], dim=0)
+        Z_all = _eval_model_layer_batch(model, X_3N, layer_idx=layer_idx, params=params).reshape(3, N, -1)
+        z0, z1, z2 = Z_all[0], Z_all[1], Z_all[2]
+        z_ce = z0[:, :n_classes]
+        J_all = torch.stack([(z1 - z0) / h, (z2 - z0) / h], dim=-1)
+    else:
+        z_full = _eval_model_layer_batch(model, X, layer_idx=layer_idx, params=params)
+        z_ce = z_full[:, :n_classes]
+        J_all = compute_2d_slice_jacobian(
+            model, X, frame_2d=frame_eff, layer_idx=layer_idx, use_fd=False, params=params
+        )
+
+    loss_ce = F.cross_entropy(z_ce, y)
+    J_gr = J_all[:, n_classes : n_classes + m_grass, :]
+    J_be = J_all[:, n_classes + m_grass :, :]
+    eye2 = torch.eye(2, dtype=X.dtype, device=X.device)
+
+    # Scale-invariant Grassmannian Gauss-map auxiliary objective
+    g_gr = torch.einsum("nmi,nmj->nij", J_gr, J_gr) + eps * eye2[None, :, :]
+    U_gr = torch.einsum("nmi,nij->nmj", J_gr, _sym2_inv_sqrt_analytic(g_gr, eps=1e-8))
+    d2_gr = compute_grassmann_chordal_dist_sq(U_gr, grass_prototypes)
+    loss_gr_vor = F.cross_entropy(-0.5 * float(grass_temp) * d2_gr, y)
+    loss_gr_anc = d2_gr.gather(1, y.unsqueeze(1)).mean()
+    det_gr = torch.clamp(g_gr[:, 0, 0] * g_gr[:, 1, 1] - g_gr[:, 0, 1] * g_gr[:, 1, 0], min=1e-8)
+    loss_gr = loss_gr_vor + float(grass_anchor) * loss_gr_anc + float(lambda_reg) * (torch.log(det_gr) ** 2).mean()
+
+    # Scale-invariant conformal Beltrami shear auxiliary objective
+    if beltrami_prototypes.ndim == 3:
+        J_bf = J_be.reshape(N, k_belt, 4, 2)
+        g_bf = torch.einsum("nkai,nkaj->nkij", J_bf, J_bf) + eps * eye2[None, None, :, :]
+    else:
+        g_bf = torch.einsum("nai,naj->nij", J_be, J_be) + eps * eye2[None, :, :]
+    mu_be = compute_beltrami_coeff(g_bf)
+    d2_be = compute_poincare_dist_sq(mu_be, beltrami_prototypes)
+    loss_be_vor = F.cross_entropy(-0.5 * float(beltrami_temp) * d2_be, y)
+    loss_be_anc = d2_be.gather(1, y.unsqueeze(1)).mean()
+    det_bf = torch.clamp(g_bf[..., 0, 0] * g_bf[..., 1, 1] - g_bf[..., 0, 1] * g_bf[..., 1, 0], min=1e-8)
+    loss_be = loss_be_vor + float(beltrami_anchor) * loss_be_anc + float(lambda_reg) * (torch.log(det_bf) ** 2).mean()
+
+    total = loss_ce + float(geom_weight) * (0.5 * loss_gr + 0.5 * loss_be)
+
+    with torch.no_grad():
+        ce_acc = (z_ce.argmax(dim=-1) == y).to(X.dtype).mean().item()
+        grass_acc = (d2_gr.argmin(dim=-1) == y).to(X.dtype).mean().item()
+        belt_acc = (d2_be.argmin(dim=-1) == y).to(X.dtype).mean().item()
+    return total, {
+        "loss_total": total.item(),
+        "loss_ce": loss_ce.item(),
+        "loss_grass": loss_gr.item(),
+        "loss_beltrami": loss_be.item(),
+        "ce_acc": ce_acc,
+        "grass_acc": grass_acc,
+        "beltrami_acc": belt_acc,
+    }

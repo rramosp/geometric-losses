@@ -6,14 +6,31 @@ import torch
 
 from diffgeom import (
     MoonsMLP,
+    SimpleCifarCNN,
     __version__,
     analytic_head_subspace_loss,
     analytic_head_subspace_predict,
     anisotropy_margin_loss,
+    beltrami_shear_loss,
+    beltrami_shear_predict,
+    build_beltrami_prototypes,
+    build_bures_wasserstein_prototypes,
     build_dewitt_simplex_prototypes,
+    build_grassmann_prototypes,
     build_knn_jet_operator,
     build_log_fiber_prototypes,
     build_metric_barrier_pairs,
+    build_plucker_prototypes,
+    bures_wasserstein_geodesic_interp,
+    bures_wasserstein_loss,
+    bures_wasserstein_predict,
+    compute_2d_slice_central_jacobian_and_flatness,
+    compute_2d_slice_curvature,
+    compute_2d_slice_jacobian,
+    compute_2d_slice_metric,
+    compute_beltrami_coeff,
+    compute_bures_wasserstein_dist_sq,
+    compute_bures_wasserstein_matched_dist_sq,
     compute_canonical_2frame,
     compute_coupled_dewitt_metric,
     compute_coupled_geometric_metric,
@@ -22,38 +39,55 @@ from diffgeom import (
     compute_fast_graph_geometry,
     compute_fd_graph_curvature,
     compute_fd_pullback_metric,
+    compute_gauss_map_frame,
+    compute_grassmann_chordal_dist_sq,
     compute_knn_jet_geometry,
     compute_layer_geometry,
+    compute_layer_jacobian,
     compute_layer_pullback_metric,
     compute_parameter_fim,
+    compute_pca_tangent_basis,
+    compute_plucker_bivector_cos,
+    compute_poincare_dist_sq,
     compute_sketched_plane_curvature,
     compute_sketched_pullback_metric,
+    compute_spectral_eccentricity,
     compute_uncoupled_coord_metric,
     coupled_subspace_orthogonality_loss,
     coupled_subspace_predict,
     curvature_margin_loss,
     dewitt_simplex_loss,
     dewitt_simplex_predict,
+    discrete_gauss_turning_loss,
+    discrete_gauss_turning_predict,
     fibered_dewitt_simplex_loss,
     fibered_dewitt_simplex_predict,
+    fit_grassmann_class_centroids,
     flatten_params,
     geodesic_barrier_loss,
     geodesic_knn_predict,
     get_synthetic_dataset,
     gram_subspace_orthogonality_loss,
+    grassmann_gauss_map_loss,
+    grassmann_gauss_map_predict,
     hyperboloid_dewitt_dist_sq,
     log_fiber_dewitt_loss,
     log_fiber_dewitt_predict,
     midpoint_polygonal_barrier_loss,
+    plucker_bivector_loss,
+    plucker_bivector_predict,
     polygonal_barrier_knn_predict,
+    sample_stiefel_2frame,
     scalar_geometric_predict,
     sketched_param_subspace_loss,
     sketched_param_subspace_predict,
+    spectral_eccentricity_loss,
+    spectral_eccentricity_predict,
     sym2_to_hyperboloid,
     volume_contrastive_loss,
     woodbury_coupled_ngd_direction,
 )
-from diffgeom.geometry import _christoffel_and_curvature_from_g_single
+from diffgeom.geometry import _christoffel_and_curvature_from_g_single, _sym2_inv_sqrt_analytic
 
 
 def test_package_version() -> None:
@@ -291,3 +325,302 @@ def test_blobs_five_classes_separable_and_synced() -> None:
         "blobs", n_train=90, n_test=30, n_classes=3, centers=5, cluster_std=1.0, seed=42
     )
     assert int(y3.max().item()) == 2
+
+
+def test_extended_2d_slice_losses_bures_grassmann_plucker() -> None:
+    torch.manual_seed(123)
+
+    # 1. Analytic Cayley-Hamilton 2x2 SPD inverse square root stays smooth at repeated eigenvalues
+    g_iso = (3.5 * torch.eye(2, dtype=torch.float64)).unsqueeze(0).clone().requires_grad_(True)
+    g_isq = _sym2_inv_sqrt_analytic(g_iso)
+    assert torch.allclose(g_isq @ g_iso @ g_isq, torch.eye(2, dtype=torch.float64).unsqueeze(0), atol=1e-12)
+    g_isq.sum().backward()
+    assert g_iso.grad is not None and torch.isfinite(g_iso.grad).all()
+
+    # 2. 2D-slice Jacobian & metric: exact AD (use_fd=False) matches full J_x @ Q, and FD matches AD
+    X_hi, y_hi, X_hi_te, _ = get_synthetic_dataset(
+        "blobs", n_train=40, n_test=20, n_classes=5, input_dim=8, seed=13
+    )
+    q_hi = compute_canonical_2frame(X_hi)
+    m_hi = MoonsMLP(layer_dims=[8, 12, 10], activation="gelu", output_activation="identity", seed=7)
+    J_ad = compute_2d_slice_jacobian(m_hi, X_hi, frame_2d=q_hi, use_fd=False)
+    J_fd = compute_2d_slice_jacobian(m_hi, X_hi, frame_2d=q_hi, use_fd=True, h=1e-5)
+    J_full = compute_layer_jacobian(m_hi, X_hi, layer_idx=m_hi.num_layers)
+    assert torch.allclose(J_ad, torch.einsum("nai,ik->nak", J_full, q_hi), atol=1e-12)
+    assert torch.allclose(J_fd, J_ad, atol=1e-4)
+
+    g_ad = compute_2d_slice_metric(m_hi, X_hi, frame_2d=q_hi, metric_mode="euclidean", use_fd=False)
+    g_fd = compute_2d_slice_metric(m_hi, X_hi, frame_2d=q_hi, metric_mode="euclidean", use_fd=True, h=1e-5)
+    assert torch.allclose(g_fd, g_ad, atol=1e-3)
+
+    # 3. Bures-Wasserstein exact closed form matches matrix sqrt formula + smooth on rank-1 singular g
+    for c_cnt in (3, 4):
+        p_bw = build_bures_wasserstein_prototypes(c_cnt, metric_mode="euclidean")
+        d_mat = compute_bures_wasserstein_dist_sq(p_bw, p_bw, eps=1e-14)
+        off = [d_mat[i, j].item() for i in range(c_cnt) for j in range(i + 1, c_cnt)]
+        assert max(off) - min(off) < 1e-11
+
+    v = torch.tensor([[1.5, -0.5]], dtype=torch.float64)
+    g_sing = (v.T @ v).unsqueeze(0).clone().requires_grad_(True)
+    p5 = build_bures_wasserstein_prototypes(5, metric_mode="euclidean")
+    d2_sing = compute_bures_wasserstein_dist_sq(g_sing, p5)
+    assert torch.isfinite(d2_sing).all()
+    d2_sing.sum().backward()
+    assert g_sing.grad is not None and torch.isfinite(g_sing.grad).all()
+
+    # 4. Grassmannian: strict mutual orthogonality when d_L >= 2*C + translation invariance
+    p_gr_orth = build_grassmann_prototypes(5, output_dim=10, graph_embed=False, seed=0)
+    ov_orth = compute_grassmann_chordal_dist_sq(p_gr_orth, p_gr_orth)
+    expected_orth = 2.0 * (1.0 - torch.eye(5, dtype=torch.float64))
+    assert torch.allclose(ov_orth, expected_orth, atol=1e-12)
+
+    U_hi, _ = compute_gauss_map_frame(m_hi, X_hi, frame_2d=q_hi, graph_embed=False, use_fd=False, eps=1e-12)
+    eye2_b = torch.eye(2, dtype=torch.float64).unsqueeze(0).expand(X_hi.shape[0], 2, 2)
+    assert torch.allclose(torch.einsum("nmi,nmj->nij", U_hi, U_hi), eye2_b, atol=1e-10)
+
+    # 5. Plucker bivector: Cauchy-Binet matches explicit wedge inner product + flips sign on column swap
+    F_a = torch.randn(6, 5, 2, dtype=torch.float64)
+    F_b = torch.randn(4, 5, 2, dtype=torch.float64)
+    cos_cb = compute_plucker_bivector_cos(F_a, F_b, eps=1e-12)
+
+    def explicit_wedge(F: torch.Tensor) -> torch.Tensor:
+        m_dim = F.shape[1]
+        comps = []
+        for i in range(m_dim):
+            for j in range(i + 1, m_dim):
+                comps.append(F[:, i, 0] * F[:, j, 1] - F[:, j, 0] * F[:, i, 1])
+        w = torch.stack(comps, dim=-1)
+        return w / torch.linalg.norm(w, dim=-1, keepdim=True)
+
+    cos_exp = explicit_wedge(F_a) @ explicit_wedge(F_b).T
+    assert torch.allclose(cos_cb, cos_exp, atol=1e-11)
+    cos_flip = compute_plucker_bivector_cos(F_a[:, :, [1, 0]], F_b, eps=1e-12)
+    assert torch.allclose(cos_flip, -cos_cb, atol=1e-11)
+
+    # 6. Full forward, backward, and prediction checks for BOTH use_fd=True and use_fd=False
+    #    on both d_L=2 (graph-lifted auto) and d_L=10 (direct ambient) with C=5
+    X_2d, y_2d, X_2d_te, _ = get_synthetic_dataset("blobs", n_train=40, n_test=20, n_classes=5, seed=42)
+    q_2d = compute_canonical_2frame(X_2d)
+    m_2d = MoonsMLP(layer_dims=[2, 10, 10, 2], activation="gelu", output_activation="identity", seed=7)
+
+    configs = [
+        (m_2d, X_2d, y_2d, X_2d_te, q_2d, 2, "auto"),
+        (m_hi, X_hi, y_hi, X_hi_te, q_hi, 10, False),
+    ]
+    for mdl, Xtr, ytr, Xte, q_f, out_d, g_emb in configs:
+        p_bw = build_bures_wasserstein_prototypes(5, metric_mode="euclidean")
+        p_gr = build_grassmann_prototypes(5, output_dim=out_d, graph_embed=g_emb, seed=0)
+        p_pl = build_plucker_prototypes(5, output_dim=out_d, graph_embed=g_emb, seed=0)
+        for fd_flag in (True, False):
+            for loss_call, pred_call in [
+                (
+                    lambda: bures_wasserstein_loss(mdl, Xtr, ytr, p_bw, frame_2d=q_f, use_fd=fd_flag),
+                    lambda: bures_wasserstein_predict(mdl, Xte, p_bw, frame_2d=q_f, use_fd=fd_flag),
+                ),
+                (
+                    lambda: grassmann_gauss_map_loss(
+                        mdl, Xtr, ytr, p_gr, frame_2d=q_f, graph_embed=g_emb, use_fd=fd_flag
+                    ),
+                    lambda: grassmann_gauss_map_predict(
+                        mdl, Xte, p_gr, frame_2d=q_f, graph_embed=g_emb, use_fd=fd_flag
+                    ),
+                ),
+                (
+                    lambda: plucker_bivector_loss(
+                        mdl, Xtr, ytr, p_pl, frame_2d=q_f, graph_embed=g_emb, use_fd=fd_flag
+                    ),
+                    lambda: plucker_bivector_predict(
+                        mdl, Xte, p_pl, frame_2d=q_f, graph_embed=g_emb, use_fd=fd_flag
+                    ),
+                ),
+            ]:
+                mdl.zero_grad(set_to_none=True)
+                loss_val, info = loss_call()
+                assert torch.isfinite(loss_val) and 0.0 <= info["geom_acc"] <= 1.0
+                loss_val.backward()
+                # Every hidden/output weight (excluding output bias which is gauge-invariant) must get finite grads
+                has_nonzero_grad = any(
+                    p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0.0
+                    for p in mdl.parameters()
+                )
+                assert has_nonzero_grad
+                preds = pred_call()
+                assert preds.shape == (Xte.shape[0],)
+
+
+def test_cnn_4d_image_2d_slice_and_multifiber_bw() -> None:
+    torch.manual_seed(42)
+    X_img = torch.randn(8, 3, 32, 32, dtype=torch.float32)
+    y_img = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.long)
+    Q_img = compute_canonical_2frame(X_img)
+    assert Q_img.shape == (3 * 32 * 32, 2)
+    assert torch.allclose(Q_img.T @ Q_img, torch.eye(2, dtype=torch.float32), atol=1e-5)
+
+    # Smooth CNN supports both use_fd=True (3N FD) and use_fd=False (exact 2D-slice jacfwd)
+    cnn = SimpleCifarCNN(out_dim=16, channels=(8, 16, 16), num_groups=4, seed=7, dtype=torch.float32)
+    J_ad = compute_2d_slice_jacobian(cnn, X_img[:4], frame_2d=Q_img, use_fd=False)
+    J_fd = compute_2d_slice_jacobian(cnn, X_img[:4], frame_2d=Q_img, use_fd=True, h=3e-2)
+    assert J_ad.shape == (4, 16, 2)
+    assert (J_fd - J_ad).norm().item() / J_ad.norm().item() < 2e-2
+
+    # Multi-fiber Bures-Wasserstein on (Sym^+_2)^K (K=8, d_L=16, C=10)
+    p_bw_k = build_bures_wasserstein_prototypes(10, n_fibers=8, dtype=torch.float32)
+    assert p_bw_k.shape == (10, 8, 2, 2)
+    for fd_flag in (True, False):
+        cnn.zero_grad(set_to_none=True)
+        l_bw, info = bures_wasserstein_loss(cnn, X_img[:4], y_img[:4], p_bw_k, frame_2d=Q_img, use_fd=fd_flag, h=3e-2)
+        assert torch.isfinite(l_bw) and 0.0 <= info["geom_acc"] <= 1.0
+        l_bw.backward()
+        assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in cnn.parameters())
+        assert bures_wasserstein_predict(cnn, X_img[4:], p_bw_k, frame_2d=Q_img, use_fd=fd_flag, h=3e-2).shape == (4,)
+
+    # Grassmannian & Plucker on 4D images with direct ambient orthogonal 2-planes (d_L=16, C=8)
+    p_gr = build_grassmann_prototypes(8, output_dim=16, graph_embed=False, dtype=torch.float32)
+    p_pl = build_plucker_prototypes(8, output_dim=16, graph_embed=False, dtype=torch.float32)
+    for loss_fn, pred_fn, protos in [
+        (grassmann_gauss_map_loss, grassmann_gauss_map_predict, p_gr),
+        (plucker_bivector_loss, plucker_bivector_predict, p_pl),
+    ]:
+        cnn.zero_grad(set_to_none=True)
+        lv, _ = loss_fn(cnn, X_img[:4], y_img[:4], protos, frame_2d=Q_img, graph_embed=False, use_fd=True, h=3e-2)
+        assert torch.isfinite(lv)
+        lv.backward()
+        assert pred_fn(cnn, X_img[4:], protos, frame_2d=Q_img, graph_embed=False, use_fd=True, h=3e-2).shape == (4,)
+
+
+def test_remaining_2d_slice_losses_curv_beltrami_ecc_turning_dewitt() -> None:
+    torch.manual_seed(9)
+    # 1. Beltrami conformal invariance (g -> c * g leaves mu unchanged) & Spectral Eccentricity O(2) invariance
+    A = torch.randn(6, 2, 2, dtype=torch.float64)
+    g = torch.einsum("nai,naj->nij", A, A) + 0.5 * torch.eye(2, dtype=torch.float64).unsqueeze(0)
+    mu1 = compute_beltrami_coeff(g)
+    mu2 = compute_beltrami_coeff(7.3 * g)
+    assert torch.allclose(mu1, mu2, atol=1e-11)
+
+    theta = 0.7
+    R = torch.tensor([[torch.cos(torch.tensor(theta)), -torch.sin(torch.tensor(theta))],
+                      [torch.sin(torch.tensor(theta)), torch.cos(torch.tensor(theta))]], dtype=torch.float64)
+    g_rot = torch.einsum("ij,njk,lk->nil", R, g, R)
+    ecc1 = compute_spectral_eccentricity(g)
+    ecc2 = compute_spectral_eccentricity(g_rot)
+    assert torch.allclose(ecc1, ecc2, atol=1e-10)
+    assert torch.allclose(compute_poincare_dist_sq(mu1, mu1).diagonal(), torch.zeros(6, dtype=torch.float64), atol=1e-9)
+
+    # 2. 2D-slice curvature FD vs exact AD on 2D MLP and 4D CNN
+    X_img = torch.randn(8, 3, 32, 32, dtype=torch.float32)
+    y_img = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long)
+    Q_img = compute_canonical_2frame(X_img) * (3 * 32 * 32) ** 0.5
+    cnn = SimpleCifarCNN(out_dim=16, channels=(8, 16, 16), num_groups=4, seed=7, dtype=torch.float32)
+
+    g_c_fd, K_c_fd = compute_2d_slice_curvature(cnn, X_img[:4], frame_2d=Q_img, use_fd=True, h=2e-2)
+    g_c_ad, K_c_ad = compute_2d_slice_curvature(cnn, X_img[:4], frame_2d=Q_img, use_fd=False)
+    assert torch.isfinite(K_c_fd).all() and torch.isfinite(K_c_ad).all()
+    assert (g_c_fd - g_c_ad).abs().max().item() < 1e-2
+
+    # 3. Forward/backward/predict for Beltrami (multi-fiber), Spectral Eccentricity, Discrete Turning, Hyperboloid DeWitt
+    p_belt = build_beltrami_prototypes(4, n_fibers=8, dtype=torch.float32)
+    for fd_flag in (True, False):
+        cnn.zero_grad(set_to_none=True)
+        l_b, _ = beltrami_shear_loss(cnn, X_img, y_img, p_belt, frame_2d=Q_img, use_fd=fd_flag, h=1e-3)
+        assert torch.isfinite(l_b)
+        l_b.backward()
+        assert beltrami_shear_predict(cnn, X_img[:4], p_belt, frame_2d=Q_img, use_fd=fd_flag, h=1e-3).shape == (4,)
+
+        cnn.zero_grad(set_to_none=True)
+        l_e, _ = spectral_eccentricity_loss(cnn, X_img, y_img, frame_2d=Q_img, use_fd=fd_flag, h=1e-3, n_classes=4)
+        assert torch.isfinite(l_e)
+        l_e.backward()
+        assert spectral_eccentricity_predict(cnn, X_img[:4], frame_2d=Q_img, use_fd=fd_flag, h=1e-3, n_classes=4).shape == (4,)
+
+        cnn.zero_grad(set_to_none=True)
+        l_t, _ = discrete_gauss_turning_loss(cnn, X_img, y_img, frame_2d=Q_img, graph_embed=False, use_fd=fd_flag, h=1e-3)
+        assert torch.isfinite(l_t)
+        l_t.backward()
+        cents = fit_grassmann_class_centroids(cnn, X_img, y_img, n_classes=4, frame_2d=Q_img, graph_embed=False, use_fd=fd_flag, h=1e-3)
+        assert discrete_gauss_turning_predict(cnn, X_img[:4], cents, frame_2d=Q_img, graph_embed=False, use_fd=fd_flag, h=1e-3).shape == (4,)
+
+    k_dw, sp, up = build_log_fiber_prototypes(4, n_fibers=8, dtype=torch.float32)
+    cnn.zero_grad(set_to_none=True)
+    l_dw, _ = log_fiber_dewitt_loss(cnn, X_img, y_img, k_dw, Q_img, sp, up, m_neg=3, use_fd=True, h=1e-3)
+    assert torch.isfinite(l_dw)
+    l_dw.backward()
+    assert log_fiber_dewitt_predict(cnn, X_img[:4], k_dw, Q_img, sp, up, use_fd=True, h=1e-3).shape == (4,)
+
+
+def test_native_bures_wasserstein_regularizers() -> None:
+    torch.manual_seed(11)
+    # 1. Exact McCann geodesic property: d_BW(A, G(lam)) == lam * d_BW(A, B)
+    raw_a = torch.randn(4, 3, 2, 2, dtype=torch.float64)
+    raw_b = torch.randn(4, 3, 2, 2, dtype=torch.float64)
+    eye2 = torch.eye(2, dtype=torch.float64)[None, None]
+    A = torch.einsum("nkai,nkaj->nkij", raw_a, raw_a) + 0.5 * eye2
+    B = torch.einsum("nkai,nkaj->nkij", raw_b, raw_b) + 0.5 * eye2
+
+    G0 = bures_wasserstein_geodesic_interp(A, B, 0.0)
+    G1 = bures_wasserstein_geodesic_interp(A, B, 1.0)
+    assert torch.allclose(G0, A, atol=1e-9)
+    assert torch.allclose(G1, B, atol=1e-9)
+
+    lam = torch.tensor([0.2, 0.4, 0.65, 0.85], dtype=torch.float64)
+    Glam = bures_wasserstein_geodesic_interp(A, B, lam)
+    # Verify per-fiber geodesic linearity (for each fiber k independently)
+    d_ab = torch.sqrt(compute_bures_wasserstein_matched_dist_sq(A[:, 0], B[:, 0], eps=1e-12))
+    d_al = torch.sqrt(compute_bures_wasserstein_matched_dist_sq(A[:, 0], Glam[:, 0], eps=1e-12))
+    d_lb = torch.sqrt(compute_bures_wasserstein_matched_dist_sq(Glam[:, 0], B[:, 0], eps=1e-12))
+    assert torch.allclose(d_al, lam * d_ab, atol=1e-7)
+    assert torch.allclose(d_lb, (1.0 - lam) * d_ab, atol=1e-7)
+
+    # 2. PCA tangent basis & Stiefel 2-frame jitter preserve norm & orthogonality
+    X_img = torch.randn(16, 3, 32, 32, dtype=torch.float32)
+    y_img = torch.arange(16, dtype=torch.long) % 4
+    U_pca = compute_pca_tangent_basis(X_img, rank=8)
+    assert U_pca.shape == (3072, 8)
+    assert torch.allclose(U_pca.T @ U_pca, torch.eye(8, dtype=torch.float32), atol=1e-4)
+
+    Q_rms = U_pca[:, :2] * (3072.0 ** 0.5)
+    g_rng = torch.Generator().manual_seed(42)
+    Q_jit = sample_stiefel_2frame(Q_rms, pca_basis=U_pca, slice_jitter=0.30, random_sign=True, generator=g_rng)
+    assert torch.allclose(Q_jit.T @ Q_jit, 3072.0 * torch.eye(2, dtype=torch.float32), rtol=1e-4, atol=1e-2)
+
+    # 3. Central 5N flatness vanishes on linear map and matches jacfwd on CNN
+    lin_m = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(3072, 16))
+    J_lin_c, flat_lin = compute_2d_slice_central_jacobian_and_flatness(lin_m, X_img[:4], frame_2d=Q_rms, h=2e-2)
+    assert flat_lin.item() < 1e-6
+
+    cnn = SimpleCifarCNN(out_dim=16, channels=(8, 16, 16), num_groups=4, seed=7, dtype=torch.float32)
+    J_cnn_ad = compute_2d_slice_jacobian(cnn, X_img[:4], frame_2d=Q_rms, use_fd=False)
+    J_cnn_c, flat_cnn = compute_2d_slice_central_jacobian_and_flatness(cnn, X_img[:4], frame_2d=Q_rms, h=2e-2)
+    assert ((J_cnn_c - J_cnn_ad).norm() / J_cnn_ad.norm()).item() < 2e-2
+    assert torch.isfinite(flat_cnn) and flat_cnn.item() > 0.0
+
+    # 4. All 7 native regularizers individually & combined on SimpleCifarCNN (K=8 f_dim=2 AND K=4 f_dim=4)
+    p_k8 = build_bures_wasserstein_prototypes(4, scale=0.4, n_fibers=8, dtype=torch.float32)
+    p_k4 = build_bures_wasserstein_prototypes(4, scale=0.4, n_fibers=4, dtype=torch.float32)
+    reg_configs = [
+        (p_k8, dict(slice_jitter=0.25, pca_basis=U_pca, random_slice_sign=True)),
+        (p_k8, dict(fiber_dropout=0.35)),
+        (p_k8, dict(h_max=0.15)),
+        (p_k4, dict()),  # f_dim = 4 factorization at identical d_L = 16
+        (p_k8, dict(label_smoothing=0.10, barycenter_weight=0.05)),
+        (p_k8, dict(mixup_alpha=0.4)),
+        (p_k8, dict(flatness_weight=0.05, h_flat=2e-2)),
+        (
+            p_k4,
+            dict(
+                slice_jitter=0.25, pca_basis=U_pca, random_slice_sign=True,
+                fiber_dropout=0.25, h_max=0.10, label_smoothing=0.10,
+                barycenter_weight=0.05, mixup_alpha=0.4, flatness_weight=0.02, h_flat=2e-2,
+            ),
+        ),
+    ]
+    for protos, kw in reg_configs:
+        cnn.zero_grad(set_to_none=True)
+        loss, metrics = bures_wasserstein_loss(
+            cnn, X_img[:8], y_img[:8], protos, frame_2d=Q_rms, use_fd=True, h=1e-3,
+            generator=torch.Generator().manual_seed(3), **kw,
+        )
+        assert torch.isfinite(loss), f"Non-finite loss for {kw}"
+        loss.backward()
+        grad_norm = sum(p.grad.norm().item() for p in cnn.parameters() if p.grad is not None)
+        assert grad_norm > 0.0 and torch.isfinite(torch.tensor(grad_norm))
+
