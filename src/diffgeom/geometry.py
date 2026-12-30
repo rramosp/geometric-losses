@@ -1799,7 +1799,7 @@ def compute_canonical_2frame(X_ref: torch.Tensor, max_samples: int = 4096) -> to
             # Fast, deterministic top-2 right singular vectors for high-d_0 tensors (e.g. CIFAR images)
             if Xc.shape[0] <= d0:
                 gram = Xc @ Xc.T
-                evals, evecs = torch.linalg.eigh(gram)
+                _evals, evecs = torch.linalg.eigh(gram)
                 top_u = evecs[:, -2:].flip(-1)
                 Q0 = Xc.T @ top_u
                 Q0, _ = torch.linalg.qr(Q0)
@@ -2611,9 +2611,13 @@ def build_bures_wasserstein_prototypes(
         with torch.no_grad():
             gen = torch.Generator(device="cpu").manual_seed(seed)
             if n_classes <= dim_tan + 1:
-                centered = torch.eye(n_classes, dtype=dtype) - (1.0 / float(n_classes))
-                u_svd, _, _ = torch.linalg.svd(centered, full_matrices=False)
-                simp = u_svd[:, : n_classes - 1] * math.sqrt(float(n_classes) / float(n_classes - 1))
+                # Analytical Helmert orthonormal basis of 1^perp (exact & invariant across BLAS thread counts)
+                helmert = torch.zeros(n_classes, n_classes - 1, dtype=dtype)
+                for col_k in range(1, n_classes):
+                    norm_k = math.sqrt(float(col_k * (col_k + 1)))
+                    helmert[:col_k, col_k - 1] = 1.0 / norm_k
+                    helmert[col_k, col_k - 1] = -float(col_k) / norm_k
+                simp = helmert * math.sqrt(float(n_classes) / float(n_classes - 1))
                 V = torch.zeros(n_classes, dim_tan, dtype=dtype)
                 V[:, : n_classes - 1] = simp
                 q_bal, _ = torch.linalg.qr(torch.randn(dim_tan, dim_tan, generator=gen, dtype=dtype))
