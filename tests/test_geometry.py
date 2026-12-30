@@ -773,3 +773,134 @@ def test_continual_learning_utilities_and_all_13_arms() -> None:
         assert res["t1_metric_drift_curve"][0] == 0.0
         assert np.isfinite(res["t1_metric_drift_curve"][1])
 
+
+def test_robustness_and_ood_utilities_and_all_10_models(tmp_path) -> None:
+    import math
+
+    import numpy as np
+
+    from diffgeom import (
+        CORRUPTION_NAMES,
+        ROB_METHOD_SPECS,
+        apply_corruption,
+        build_all_prototypes,
+        build_synthetic_ood_sets,
+        compute_canonical_2frame,
+        compute_ece_and_calibration,
+        compute_ood_metrics,
+        evaluate_checkpoint_corruptions_and_adversarial,
+        evaluate_checkpoint_ood_and_calibration,
+        fit_temperature_scaler,
+        from_pixel_space,
+        to_pixel_space,
+        train_single_robustness_checkpoint,
+    )
+
+    assert len(ROB_METHOD_SPECS) == 10
+    assert len(CORRUPTION_NAMES) == 10
+
+    # 0. Regression check: multi-fiber BW prototypes must be invariant across BLAS thread counts
+    prev_thr = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        p_t1 = build_bures_wasserstein_prototypes(100, scale=0.40, n_fibers=96, seed=0, dtype=torch.float32)
+        torch.set_num_threads(4)
+        p_t4 = build_bures_wasserstein_prototypes(100, scale=0.40, n_fibers=96, seed=0, dtype=torch.float32)
+        torch.set_num_threads(8)
+        p_t8 = build_bures_wasserstein_prototypes(100, scale=0.40, n_fibers=96, seed=0, dtype=torch.float32)
+    finally:
+        torch.set_num_threads(prev_thr)
+    assert torch.allclose(p_t1, p_t4, atol=1e-5)
+    assert torch.allclose(p_t1, p_t8, atol=1e-5)
+
+    # 1. Pixel-space normalization round-trip & all 10 corruptions preserve shape & finiteness
+    torch.manual_seed(0)
+    x_pix = torch.rand(6, 3, 32, 32, dtype=torch.float32)
+    x_norm = from_pixel_space(x_pix)
+    assert torch.allclose(to_pixel_space(x_norm), x_pix, atol=1e-5)
+
+    for cname in CORRUPTION_NAMES:
+        for sev in (1, 5):
+            xc = apply_corruption(x_norm, cname, severity=sev, seed=42)
+            assert xc.shape == x_norm.shape and torch.isfinite(xc).all()
+
+    # 2. Synthetic OOD suites, temperature scaling, ECE/AURC, and OOD AUROC/FPR95
+    ood_synth = build_synthetic_ood_sets(x_norm, n_per_set=4, seed=42)
+    assert set(ood_synth.keys()) == {"rotated_90_180", "jigsaw_4x4", "gaussian_noise", "smooth_sine"}
+    for xo in ood_synth.values():
+        assert xo.shape == (4, 3, 32, 32) and torch.isfinite(xo).all()
+
+    sc_demo = torch.tensor([[4.0, 0.1, -1.0], [-1.0, 3.0, 0.0], [0.2, 0.5, 2.5], [1.0, 2.0, 0.1]])
+    y_demo = torch.tensor([0, 1, 2, 0])
+    t_star = fit_temperature_scaler(sc_demo, y_demo)
+    assert 1e-3 <= t_star <= 1e3
+    cal_m = compute_ece_and_calibration(sc_demo, y_demo, temperature=t_star)
+    assert 0.0 <= cal_m["ece"] <= 1.0 and 0.0 <= cal_m["aurc"] <= 1.0 and np.isfinite(cal_m["nll"])
+    ood_m = compute_ood_metrics(np.array([2.0, 3.0, 4.0, 5.0]), np.array([-2.0, -1.0, 0.0, 1.0]))
+    assert ood_m["auroc"] == 1.0 and ood_m["fpr95"] == 0.0
+
+    # 3. End-to-end tiny 4-class train + OOD/cal + white-box FGSM/PGD (nonzero attack grads!) + corruptions + smoothness
+    n_cls = 4
+    X_tr = from_pixel_space(torch.rand(16, 3, 32, 32, dtype=torch.float32))
+    y_tr = torch.arange(16, dtype=torch.long) % n_cls
+    X_te = from_pixel_space(torch.rand(12, 3, 32, 32, dtype=torch.float32))
+    y_te = torch.arange(12, dtype=torch.long) % n_cls
+    f2c = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    frame_2d = compute_canonical_2frame(X_tr) * math.sqrt(float(3 * 32 * 32))
+    protos = build_all_prototypes(n_classes=n_cls, dtype=torch.float32)
+    ood_tiny = {"gaussian_noise": ood_synth["gaussian_noise"]}
+
+    for spec in ROB_METHOD_SPECS:
+        ckpt_p = tmp_path / f"{spec.key}.pt"
+        meta_p = tmp_path / f"{spec.key}.json"
+        meta = train_single_robustness_checkpoint(
+            method_key=spec.key,
+            X_train=X_tr,
+            y_train=y_tr,
+            X_test=X_te,
+            y_test=y_te,
+            fine_to_coarse=f2c,
+            ckpt_path=ckpt_p,
+            meta_path=meta_p,
+            channels=(8, 16, 16),
+            epochs=1,
+            batch_size=8,
+            seed=7,
+        )
+        assert np.isfinite(meta["final_loss"]) and 0.0 <= meta["clean_top1"] <= 100.0
+
+        ck = torch.load(ckpt_p, weights_only=True)
+        mdl = SimpleCifarCNN(out_dim=int(ck["out_dim"]), channels=tuple(ck["channels"]), seed=7)
+        mdl.load_state_dict(ck["state_dict"])
+
+        ood_res = evaluate_checkpoint_ood_and_calibration(
+            spec.key, mdl, X_tr, y_tr, X_te, y_te, ood_tiny, frame_2d, protos, seed=42
+        )
+        assert 0.0 <= ood_res["best_mean_ood_auroc"] <= 1.0
+        assert 0.0 <= ood_res["cal_ts"]["ece"] <= 1.0
+        if spec.family == "Hybrid":
+            assert "aux_geom" in ood_res["detector_names"] and "hybrid_fusion" in ood_res["detector_names"]
+
+        rob_res = evaluate_checkpoint_corruptions_and_adversarial(
+            spec.key,
+            mdl,
+            X_te,
+            y_te,
+            frame_2d,
+            protos,
+            n_adv=8,
+            n_corr=8,
+            n_mech=4,
+            pgd_steps=2,
+            linf_epsilons=(0.0, 4.0 / 255.0),
+            l2_epsilons=(0.0, 0.5),
+            seed=42,
+            adv_save_path=tmp_path / f"{spec.key}_pgd4.pt",
+        )
+        # Critical sanity check: zero gradient masking on EVERY model including pure geometric manifolds!
+        assert rob_res["mean_attack_grad_norm"] > 0.0 and np.isfinite(rob_res["mean_attack_grad_norm"])
+        assert 0.0 <= rob_res["mca"] <= 100.0
+        assert np.isfinite(rob_res["mechanistic"]["score_grad_norm"])
+        assert np.isfinite(rob_res["mechanistic"]["backbone_flatness"])
+        assert (tmp_path / f"{spec.key}_pgd4.pt").exists()
+
