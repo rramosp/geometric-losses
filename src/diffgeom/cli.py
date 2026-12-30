@@ -12,14 +12,14 @@ def build_notebooks_main() -> None:
     """Build and execute all (or selected) differential geometry notebooks."""
     parser = argparse.ArgumentParser(
         prog="diffgeom-build-notebooks",
-        description="Build and execute the 14 differential-geometry notebooks.",
+        description="Build and execute the 16 differential-geometry notebooks.",
     )
     parser.add_argument(
         "notebooks",
         nargs="*",
         type=int,
-        choices=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-        help="Optional subset of notebook numbers (1..14) to rebuild; defaults to all 14.",
+        choices=list(range(1, 17)),
+        help="Optional subset of notebook numbers (1..16) to rebuild; defaults to all 16.",
     )
     args = parser.parse_args()
 
@@ -32,6 +32,6 @@ def build_notebooks_main() -> None:
         sys.path.insert(0, str(repo_root))
 
     mod = runpy.run_path(str(script_path), run_name="diffgeom._notebook_builder")
-    targets = args.notebooks or [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    targets = args.notebooks or list(range(1, 17))
     for idx in targets:
         mod[f"build_notebook_{idx:02d}"]()
