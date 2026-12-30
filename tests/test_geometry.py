@@ -700,3 +700,76 @@ def test_data_ablation_utilities_and_all_15_objectives() -> None:
         assert 0.0 <= res["test_top1"] <= 100.0
         assert 0.0 <= res["margin_auroc"] <= 1.0
 
+
+def test_continual_learning_utilities_and_all_13_arms() -> None:
+    import numpy as np
+
+    from diffgeom import (
+        CL_METHOD_SPECS,
+        build_simplex_etf_prototypes,
+        build_split_cifar100_tasks,
+        compute_cl_summary_metrics,
+        train_and_eval_cl_arm,
+    )
+    from diffgeom.continual import _append_orthonormal_basis, _project_backbone_step
+
+    assert len(CL_METHOD_SPECS) == 13
+
+    # 1. Task split is a bijection across all 100 classes
+    order, inv_map = build_split_cifar100_tasks(n_classes=100, n_tasks=5, seed=42)
+    assert len(set(order.tolist())) == 100
+    assert np.all(inv_map[order] == np.arange(100))
+
+    # 2. Simplex-ETF prototypes are unit-norm and well-dispersed
+    etf = build_simplex_etf_prototypes(n_classes=10, feat_dim=16, seed=0)
+    assert etf.shape == (10, 16)
+    assert torch.allclose(etf.norm(dim=-1), torch.ones(10), atol=1e-5)
+    off_diag = (etf @ etf.T) - torch.eye(10)
+    assert float(off_diag.max().item()) < 0.05
+
+    # 3. Exact-step OGD projection guarantees Q^T delta == 0
+    mdl = SimpleCifarCNN(out_dim=4, channels=(8, 16, 16), seed=0)
+    p_tot = sum(p.numel() for p in mdl.features.parameters())
+    q_basis = _append_orthonormal_basis(None, [torch.randn(p_tot), torch.randn(p_tot)])
+    prev_p = [p.detach().clone() for p in mdl.features.parameters()]
+    with torch.no_grad():
+        for p in mdl.features.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+    _project_backbone_step(mdl, prev_p, q_basis)
+    delta = torch.cat([(p.detach() - p0).reshape(-1) for p, p0 in zip(mdl.features.parameters(), prev_p, strict=True)])
+    assert float((q_basis.T @ delta).abs().max().item()) < 1e-5
+
+    # 4. Summary metrics sanity check
+    summ = compute_cl_summary_metrics([[80.0, 0.0], [60.0, 90.0]])
+    assert abs(summ["final_avg"] - 75.0) < 1e-6
+    assert abs(summ["bwt"] - (-20.0)) < 1e-6
+
+    # 5. End-to-end 2-task, 1-epoch smoke check across ALL 13 continual learning arms
+    torch.manual_seed(0)
+    n_cls = 4
+    X_tr = torch.randn(16, 3, 32, 32, dtype=torch.float32)
+    y_tr = torch.arange(16, dtype=torch.long) % n_cls
+    X_te = torch.randn(12, 3, 32, 32, dtype=torch.float32)
+    y_te = torch.arange(12, dtype=torch.long) % n_cls
+    for spec in CL_METHOD_SPECS:
+        res = train_and_eval_cl_arm(
+            method_key=spec.key,
+            X_train=X_tr,
+            y_train_raw=y_tr,
+            X_test=X_te,
+            y_test_raw=y_te,
+            n_tasks=2,
+            epochs_per_task=1,
+            batch_size=8,
+            replay_batch_size=4,
+            exemplars_per_class=2,
+            channels=(8, 16, 16),
+        )
+        assert len(res["cil_matrix"]) == 2 and len(res["til_matrix"]) == 2
+        assert 0.0 <= res["cil_summary"]["final_avg"] <= 100.0
+        assert 0.0 <= res["til_summary"]["final_avg"] <= 100.0
+        assert 0.0 <= res["final_auroc"] <= 1.0
+        assert abs(res["t1_feat_cos_curve"][0] - 1.0) < 1e-5
+        assert res["t1_metric_drift_curve"][0] == 0.0
+        assert np.isfinite(res["t1_metric_drift_curve"][1])
+

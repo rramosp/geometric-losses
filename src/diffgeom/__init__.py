@@ -2,6 +2,16 @@
 
 __version__ = "0.1.0"
 
+from .continual import (
+    CL_METHOD_BY_KEY,
+    CL_METHOD_SPECS,
+    CLMethodSpec,
+    build_simplex_etf_prototypes,
+    build_split_cifar100_tasks,
+    compute_cl_summary_metrics,
+    run_split_cifar100_continual,
+    train_and_eval_cl_arm,
+)
 from .data_ablation import (
     METHOD_BY_KEY,
     METHOD_SPECS,
@@ -115,9 +125,12 @@ from .geometry import (
 )
 
 __all__ = [
+    "CL_METHOD_BY_KEY",
+    "CL_METHOD_SPECS",
     "METHOD_BY_KEY",
     "METHOD_SPECS",
     "SAMPLES_PER_CLASS_DEFAULT",
+    "CLMethodSpec",
     "MethodSpec",
     "MoonsMLP",
     "SimpleCifarCNN",
@@ -137,6 +150,8 @@ __all__ = [
     "build_metric_barrier_pairs",
     "build_nested_cifar100_indices",
     "build_plucker_prototypes",
+    "build_simplex_etf_prototypes",
+    "build_split_cifar100_tasks",
     "bures_wasserstein_geodesic_interp",
     "bures_wasserstein_loss",
     "bures_wasserstein_loss_from_metric",
@@ -152,6 +167,7 @@ __all__ = [
     "compute_bures_wasserstein_matched_dist_sq",
     "compute_canonical_2frame",
     "compute_christoffel_symbols",
+    "compute_cl_summary_metrics",
     "compute_coupled_dewitt_metric",
     "compute_coupled_geometric_metric",
     "compute_coupled_subspace_factors",
@@ -213,6 +229,7 @@ __all__ = [
     "polygonal_barrier_knn_predict",
     "predict_objective_scores",
     "run_cifar100_data_ablation",
+    "run_split_cifar100_continual",
     "sample_stiefel_2frame",
     "scalar_geometric_predict",
     "sketched_param_subspace_loss",
@@ -220,6 +237,7 @@ __all__ = [
     "spectral_eccentricity_loss",
     "spectral_eccentricity_predict",
     "sym2_to_hyperboloid",
+    "train_and_eval_cl_arm",
     "train_and_eval_single_run",
     "volume_contrastive_loss",
     "woodbury_coupled_ngd_direction",
