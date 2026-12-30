@@ -2,6 +2,21 @@
 
 __version__ = "0.1.0"
 
+from .data_ablation import (
+    METHOD_BY_KEY,
+    METHOD_SPECS,
+    SAMPLES_PER_CLASS_DEFAULT,
+    MethodSpec,
+    build_all_prototypes,
+    build_nested_cifar100_indices,
+    compute_ablation_schedule,
+    compute_objective_loss,
+    compute_slice_principal_angles,
+    evaluate_objective_metrics,
+    predict_objective_scores,
+    run_cifar100_data_ablation,
+    train_and_eval_single_run,
+)
 from .geometry import (
     MoonsMLP,
     SimpleCifarCNN,
@@ -100,6 +115,10 @@ from .geometry import (
 )
 
 __all__ = [
+    "METHOD_BY_KEY",
+    "METHOD_SPECS",
+    "SAMPLES_PER_CLASS_DEFAULT",
+    "MethodSpec",
     "MoonsMLP",
     "SimpleCifarCNN",
     "__version__",
@@ -108,6 +127,7 @@ __all__ = [
     "anisotropy_margin_loss",
     "beltrami_shear_loss",
     "beltrami_shear_predict",
+    "build_all_prototypes",
     "build_beltrami_prototypes",
     "build_bures_wasserstein_prototypes",
     "build_dewitt_simplex_prototypes",
@@ -115,6 +135,7 @@ __all__ = [
     "build_knn_jet_operator",
     "build_log_fiber_prototypes",
     "build_metric_barrier_pairs",
+    "build_nested_cifar100_indices",
     "build_plucker_prototypes",
     "bures_wasserstein_geodesic_interp",
     "bures_wasserstein_loss",
@@ -124,6 +145,7 @@ __all__ = [
     "compute_2d_slice_curvature",
     "compute_2d_slice_jacobian",
     "compute_2d_slice_metric",
+    "compute_ablation_schedule",
     "compute_analytic_head_subspaces",
     "compute_beltrami_coeff",
     "compute_bures_wasserstein_dist_sq",
@@ -146,6 +168,7 @@ __all__ = [
     "compute_layer_jacobian",
     "compute_layer_pullback_metric",
     "compute_metric_spectrum",
+    "compute_objective_loss",
     "compute_parameter_fim",
     "compute_pca_tangent_basis",
     "compute_plucker_bivector_cos",
@@ -153,6 +176,7 @@ __all__ = [
     "compute_sketched_param_subspaces",
     "compute_sketched_plane_curvature",
     "compute_sketched_pullback_metric",
+    "compute_slice_principal_angles",
     "compute_spectral_eccentricity",
     "compute_uncoupled_coord_metric",
     "compute_volume_element",
@@ -163,6 +187,7 @@ __all__ = [
     "dewitt_simplex_predict",
     "discrete_gauss_turning_loss",
     "discrete_gauss_turning_predict",
+    "evaluate_objective_metrics",
     "fiber_hyperboloid_coords",
     "fibered_dewitt_simplex_loss",
     "fibered_dewitt_simplex_predict",
@@ -186,6 +211,8 @@ __all__ = [
     "plucker_bivector_loss",
     "plucker_bivector_predict",
     "polygonal_barrier_knn_predict",
+    "predict_objective_scores",
+    "run_cifar100_data_ablation",
     "sample_stiefel_2frame",
     "scalar_geometric_predict",
     "sketched_param_subspace_loss",
@@ -193,6 +220,7 @@ __all__ = [
     "spectral_eccentricity_loss",
     "spectral_eccentricity_predict",
     "sym2_to_hyperboloid",
+    "train_and_eval_single_run",
     "volume_contrastive_loss",
     "woodbury_coupled_ngd_direction",
 ]

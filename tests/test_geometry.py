@@ -624,3 +624,79 @@ def test_native_bures_wasserstein_regularizers() -> None:
         grad_norm = sum(p.grad.norm().item() for p in cnn.parameters() if p.grad is not None)
         assert grad_norm > 0.0 and torch.isfinite(torch.tensor(grad_norm))
 
+
+def test_data_ablation_utilities_and_all_15_objectives() -> None:
+    import numpy as np
+
+    from diffgeom import (
+        METHOD_SPECS,
+        build_all_prototypes,
+        build_nested_cifar100_indices,
+        compute_ablation_schedule,
+        compute_slice_principal_angles,
+        train_and_eval_single_run,
+    )
+
+    assert len(METHOD_SPECS) == 15
+
+    # 1. Nested subsets must be strictly nested and class-balanced
+    y_synth = np.repeat(np.arange(10, dtype=np.int64), 20)
+    subsets = build_nested_cifar100_indices(y_synth, samples_per_class=[2, 5, 10, 20], seed=42)
+    prev_set: set[int] = set()
+    for n_pc in [2, 5, 10, 20]:
+        idx = subsets[n_pc]
+        assert len(idx) == 10 * n_pc
+        assert np.all(np.bincount(y_synth[idx], minlength=10) == n_pc)
+        cur_set = set(idx.tolist())
+        assert prev_set.issubset(cur_set)
+        prev_set = cur_set
+
+    # 2. Adaptive schedule enforces >= min_opt_steps at small N and base_epochs at large N
+    s2 = compute_ablation_schedule(2, n_classes=100, max_batch_size=256, base_epochs=30, min_opt_steps=600)
+    s100 = compute_ablation_schedule(100, n_classes=100, max_batch_size=256, base_epochs=30, min_opt_steps=600)
+    s500 = compute_ablation_schedule(500, n_classes=100, max_batch_size=256, base_epochs=30, min_opt_steps=600)
+    assert s2["n_train"] == 200 and s2["batch_size"] == 200 and s2["total_steps"] >= 600
+    assert s100["n_train"] == 10000 and s100["batch_size"] == 256 and s100["epochs"] == 30
+    assert s500["n_train"] == 50000 and s500["batch_size"] == 256 and s500["epochs"] == 30
+
+    # 3. Principal angle sanity check (identical 2-frames -> 0 deg; orthogonal 2-frames -> 90 deg)
+    Q_id = torch.eye(8, 2)
+    Q_orth = torch.zeros(8, 2)
+    Q_orth[2, 0] = 1.0
+    Q_orth[3, 1] = 1.0
+    t1_0, t2_0, ch_0 = compute_slice_principal_angles(Q_id, Q_id)
+    t1_90, t2_90, ch_90 = compute_slice_principal_angles(Q_id, Q_orth)
+    assert max(t1_0, t2_0, ch_0) < 1e-6
+    assert abs(t1_90 - 90.0) < 1e-4 and abs(t2_90 - 90.0) < 1e-4 and abs(ch_90 - 2.0 ** 0.5) < 1e-4
+
+    # 4. End-to-end 1-step smoke check across ALL 15 objectives on tiny synthetic CIFAR-shaped data
+    torch.manual_seed(0)
+    n_cls = 4
+    X_tr = torch.randn(16, 3, 32, 32, dtype=torch.float32)
+    y_tr = torch.arange(16, dtype=torch.long) % n_cls
+    X_te = torch.randn(12, 3, 32, 32, dtype=torch.float32)
+    y_te = torch.arange(12, dtype=torch.long) % n_cls
+    f2c = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    sub_idx = np.arange(16, dtype=np.int64)
+    protos = build_all_prototypes(n_classes=n_cls, dtype=torch.float32)
+    for spec in METHOD_SPECS:
+        res = train_and_eval_single_run(
+            method_key=spec.key,
+            n_per_class=4,
+            X_train_full=X_tr,
+            y_train_full=y_tr,
+            X_test=X_te,
+            y_test=y_te,
+            fine_to_coarse=f2c,
+            subset_indices=sub_idx,
+            protos=protos,
+            channels=(8, 16, 16),
+            max_batch_size=16,
+            base_epochs=1,
+            min_opt_steps=1,
+            n_checkpoints=1,
+        )
+        assert np.isfinite(res["final_loss"])
+        assert 0.0 <= res["test_top1"] <= 100.0
+        assert 0.0 <= res["margin_auroc"] <= 1.0
+
