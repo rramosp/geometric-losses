@@ -1,0 +1,891 @@
+"""Multimodal dataset loaders, compact caching, domain-native corruptions, and OOD builders.
+
+Supports four diverse non-vision benchmarks mirroring the CIFAR-100 Notebooks 13-18 protocol:
+  1. ``tabular_dionis``        — OpenML Dionis (100 balanced ID classes, D=60, + unseen classes Near-OOD/Transfer)
+  2. ``tabular_helena``        — OpenML Helena (100 long-tail imbalanced classes, D=27, + Dionis-27 Far-OOD)
+  3. ``timeseries_wisdm_usc``  — UCI WISDM v2 Smartwatch 6-axis IMU (18 activities, subject-disjoint) + Phone & USCActivity
+  4. ``timeseries_satellite``  — MONSTER Sentinel-2 S2Agri (20 balanced crops, 10x24) + rare crops Near-OOD & Tiselac Transfer
+"""
+
+from __future__ import annotations
+
+import io
+import math
+import os
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+RAW_CACHE_DIR = Path.home() / ".cache" / "diffgeom" / "raw"
+PREP_CACHE_DIR = Path.home() / ".cache" / "diffgeom" / "prepared"
+
+
+@dataclass(frozen=True)
+class DatasetSuiteSpec:
+    """High-level configuration for a multimodal benchmark dataset."""
+
+    key: str
+    folder: str
+    title: str
+    modality: str  # "tabular" | "timeseries"
+    arch: str      # "tabular_resnet_plr" | "ts_1dcnn" | "ts_patchtst"
+    arch_label: str
+    n_classes: int
+    n_cl_tasks: int
+    n_novel_classes: int
+    imbalanced: bool
+    ablation_points: tuple[int, ...]  # per-class counts (balanced) or total percentages (imbalanced)
+    ablation_is_pct: bool
+    epochs: int
+    cl_epochs_per_task: int
+    batch_size: int
+    lr: float
+
+
+DATASET_SPECS: dict[str, DatasetSuiteSpec] = {
+    "tabular_dionis": DatasetSuiteSpec(
+        key="tabular_dionis",
+        folder="tabular-dionis",
+        title="Tabular Dionis (100 Balanced Classes, D=60)",
+        modality="tabular",
+        arch="tabular_resnet_plr",
+        arch_label="TabularResNet + PLR",
+        n_classes=100,
+        n_cl_tasks=5,
+        n_novel_classes=20,
+        imbalanced=False,
+        ablation_points=(2, 5, 10, 25, 50, 100, 300),
+        ablation_is_pct=False,
+        epochs=25,
+        cl_epochs_per_task=15,
+        batch_size=256,
+        lr=2e-3,
+    ),
+    "tabular_helena": DatasetSuiteSpec(
+        key="tabular_helena",
+        folder="tabular-helena",
+        title="Tabular Helena (100 Imbalanced Classes, D=27)",
+        modality="tabular",
+        arch="tabular_resnet_plr",
+        arch_label="TabularResNet + PLR",
+        n_classes=100,
+        n_cl_tasks=5,
+        n_novel_classes=20,
+        imbalanced=True,
+        ablation_points=(2, 5, 10, 25, 50, 100),  # stratified % of training set
+        ablation_is_pct=True,
+        epochs=25,
+        cl_epochs_per_task=15,
+        batch_size=256,
+        lr=2e-3,
+    ),
+    "timeseries_wisdm_usc": DatasetSuiteSpec(
+        key="timeseries_wisdm_usc",
+        folder="timeseries-wisdm-usc",
+        title="Time-Series WISDM Smartwatch IMU (18 Activities, 6×100) + Phone & USCActivity",
+        modality="timeseries",
+        arch="ts_1dcnn",
+        arch_label="Dilated 1D-ResNet (GroupNorm+GELU)",
+        n_classes=18,
+        n_cl_tasks=6,
+        n_novel_classes=6,
+        imbalanced=False,
+        ablation_points=(5, 15, 50, 150, 400, 800, 1200),
+        ablation_is_pct=False,
+        epochs=25,
+        cl_epochs_per_task=15,
+        batch_size=256,
+        lr=2.5e-3,
+    ),
+    "timeseries_satellite": DatasetSuiteSpec(
+        key="timeseries_satellite",
+        folder="timeseries-satellite",
+        title="Satellite Multi-Spectral Time Series: Sentinel-2 S2Agri (20 Crops, 10×24) + Tiselac",
+        modality="timeseries",
+        arch="ts_patchtst",
+        arch_label="PatchTST-Lite (Smooth Pre-LN Transformer)",
+        n_classes=20,
+        n_cl_tasks=5,
+        n_novel_classes=5,
+        imbalanced=False,
+        ablation_points=(5, 15, 50, 150, 400, 800, 1250),
+        ablation_is_pct=False,
+        epochs=25,
+        cl_epochs_per_task=15,
+        batch_size=256,
+        lr=2e-3,
+    ),
+}
+
+TABULAR_CORRUPTIONS: tuple[str, ...] = (
+    "gaussian_noise",
+    "heavy_tail_noise",
+    "impulse_spike",
+    "quantize_round",
+    "feature_mix_blur",
+    "global_scale",
+    "feature_shift",
+    "power_warp",
+    "channel_gain",
+    "feature_dropout",
+)
+
+TABULAR_CORRUPTION_GROUPS: dict[str, str] = {
+    "gaussian_noise": "Noise",
+    "heavy_tail_noise": "Noise",
+    "impulse_spike": "Noise",
+    "quantize_round": "Resolution",
+    "feature_mix_blur": "Resolution",
+    "global_scale": "Calibration",
+    "feature_shift": "Calibration",
+    "power_warp": "Calibration",
+    "channel_gain": "Calibration",
+    "feature_dropout": "Missingness",
+}
+
+TS_CORRUPTIONS: tuple[str, ...] = (
+    "gaussian_noise",
+    "impulse_spike",
+    "baseline_wander",
+    "gaussian_smooth",
+    "temporal_downsample",
+    "amplitude_scale",
+    "baseline_offset",
+    "power_warp",
+    "channel_gain",
+    "segment_dropout",
+)
+
+TS_CORRUPTION_GROUPS: dict[str, str] = {
+    "gaussian_noise": "Noise",
+    "impulse_spike": "Noise",
+    "baseline_wander": "Noise",
+    "gaussian_smooth": "Blur",
+    "temporal_downsample": "Blur",
+    "amplitude_scale": "Sensor Drift",
+    "baseline_offset": "Sensor Drift",
+    "power_warp": "Sensor Drift",
+    "channel_gain": "Sensor Drift",
+    "segment_dropout": "Dropout",
+}
+
+
+def _ensure_download(fname: str, url: str) -> Path:
+    RAW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = RAW_CACHE_DIR / fname
+    if dst.exists() and dst.stat().st_size > 1000:
+        return dst
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "scikit-learn"})
+    with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as f:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    os.replace(tmp, dst)
+    return dst
+
+
+def _parse_numeric_arff_class_first(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Fast streaming parser for OpenML ARFF files where column 0 is integer-like class label and rest are numeric."""
+    rows_x: list[list[float]] = []
+    rows_y: list[int] = []
+    in_data = False
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("%"):
+                continue
+            if not in_data:
+                if s.lower() == "@data":
+                    in_data = True
+                continue
+            parts = s.split(",")
+            lbl = parts[0].strip().strip("'\"")
+            rows_y.append(int(float(lbl)))
+            rows_x.append([float(v) for v in parts[1:]])
+    X = np.asarray(rows_x, dtype=np.float32)
+    y = np.asarray(rows_y, dtype=np.int64)
+    # Remap sorted unique labels -> 0..C-1
+    uniq = np.unique(y)
+    remap = {int(v): i for i, v in enumerate(uniq)}
+    y_mapped = np.array([remap[int(v)] for v in y], dtype=np.int64)
+    return X, y_mapped
+
+
+def _standardize_tabular(
+    X_train: np.ndarray,
+    *others: np.ndarray,
+    clip_val: float = 10.0,
+) -> tuple[np.ndarray, ...]:
+    mu = X_train.mean(axis=0, keepdims=True)
+    sd = X_train.std(axis=0, keepdims=True)
+    sd = np.where(sd < 1e-6, 1.0, sd)
+    out = [np.clip((X_train - mu) / sd, -clip_val, clip_val).astype(np.float32)]
+    for arr in others:
+        out.append(np.clip((arr - mu) / sd, -clip_val, clip_val).astype(np.float32))
+    return tuple(out)
+
+
+def _standardize_timeseries(
+    X_train: np.ndarray,
+    *others: np.ndarray,
+    clip_val: float = 10.0,
+) -> tuple[np.ndarray, ...]:
+    # Per-channel mean/std across (N, T)
+    mu = X_train.mean(axis=(0, 2), keepdims=True)
+    sd = X_train.std(axis=(0, 2), keepdims=True)
+    sd = np.where(sd < 1e-6, 1.0, sd)
+    out = [np.clip((X_train - mu) / sd, -clip_val, clip_val).astype(np.float32)]
+    for arr in others:
+        out.append(np.clip((arr - mu) / sd, -clip_val, clip_val).astype(np.float32))
+    return tuple(out)
+
+
+def _make_centroid_superclasses(X_train: np.ndarray, y_train: np.ndarray, n_classes: int, n_groups: int = 20) -> np.ndarray:
+    """Cluster class centroids deterministically into semantic supergroups for realistic asymmetric label noise."""
+    from sklearn.cluster import KMeans
+
+    flat = X_train.reshape(X_train.shape[0], -1)
+    cents = np.zeros((n_classes, flat.shape[1]), dtype=np.float32)
+    for c in range(n_classes):
+        mc = y_train == c
+        if mc.any():
+            cents[c] = flat[mc].mean(axis=0)
+    k = min(n_groups, max(2, n_classes // 4))
+    km = KMeans(n_clusters=k, n_init=10, random_state=42)
+    return km.fit_predict(cents).astype(np.int64)
+
+
+def load_tabular_dionis(seed: int = 42) -> dict[str, Any]:
+    """Load/prepare compact cached Dionis 100-class balanced tabular benchmark + unseen-class Near-OOD & Transfer."""
+    PREP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_p = PREP_CACHE_DIR / f"tabular_dionis_s{seed}_v1.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    arff_p = _ensure_download("dionis.arff", "https://openml.org/data/v1/download/19335690/dionis.arff")
+    X_all, y_all = _parse_numeric_arff_class_first(arff_p)
+    rng = np.random.RandomState(seed)
+
+    # Select first 100 classes for ID (300 train + 100 test per class = 30k / 10k)
+    # Classes 100..119 (20 unseen classes) -> Near-OOD & Target Transfer A; 120..129 (10 unseen) -> Target Transfer B
+    tr_idx, te_idx = [], []
+    for c in range(100):
+        ic = np.flatnonzero(y_all == c)
+        rng.shuffle(ic)
+        tr_idx.append(ic[:300])
+        te_idx.append(ic[300:400])
+    tr_i = np.concatenate(tr_idx)
+    te_i = np.concatenate(te_idx)
+    rng.shuffle(tr_i)
+    rng.shuffle(te_i)
+
+    # Unseen classes 100..119 (200 per class -> 4,000 total: 2k tr / 2k te for transfer; 3k for Near-OOD)
+    unseen_a_tr, unseen_a_te = [], []
+    for c in range(100, 120):
+        ic = np.flatnonzero(y_all == c)
+        rng.shuffle(ic)
+        unseen_a_tr.append(ic[:100])
+        unseen_a_te.append(ic[100:250])
+    ua_tr = np.concatenate(unseen_a_tr)
+    ua_te = np.concatenate(unseen_a_te)
+    rng.shuffle(ua_tr)
+    rng.shuffle(ua_te)
+
+    # Unseen classes 120..129 (10 classes -> 2k tr / 3k te)
+    unseen_b_tr, unseen_b_te = [], []
+    for c in range(120, 130):
+        ic = np.flatnonzero(y_all == c)
+        rng.shuffle(ic)
+        unseen_b_tr.append(ic[:200])
+        unseen_b_te.append(ic[200:500])
+    ub_tr = np.concatenate(unseen_b_tr)
+    ub_te = np.concatenate(unseen_b_te)
+    rng.shuffle(ub_tr)
+    rng.shuffle(ub_te)
+
+    X_tr, X_te, X_ua_tr, X_ua_te, X_ub_tr, X_ub_te = _standardize_tabular(
+        X_all[tr_i], X_all[te_i], X_all[ua_tr], X_all[ua_te], X_all[ub_tr], X_all[ub_te]
+    )
+    y_tr = y_all[tr_i]
+    y_te = y_all[te_i]
+    f2c = _make_centroid_superclasses(X_tr, y_tr, n_classes=100, n_groups=20)
+
+    bundle = {
+        "X_train": torch.tensor(X_tr, dtype=torch.float32),
+        "y_train": torch.tensor(y_tr, dtype=torch.long),
+        "X_test": torch.tensor(X_te, dtype=torch.float32),
+        "y_test": torch.tensor(y_te, dtype=torch.long),
+        "fine_to_coarse": torch.tensor(f2c, dtype=torch.long),
+        "ood_real": {
+            "unseen_dionis_20": torch.tensor(X_ua_te[:3000], dtype=torch.float32),
+            "unseen_dionis_10": torch.tensor(X_ub_te[:3000], dtype=torch.float32),
+        },
+        "transfer": {
+            "dionis_unseen20": (
+                torch.tensor(X_ua_tr, dtype=torch.float32),
+                torch.tensor(y_all[ua_tr] - 100, dtype=torch.long),
+                torch.tensor(X_ua_te, dtype=torch.float32),
+                torch.tensor(y_all[ua_te] - 100, dtype=torch.long),
+            ),
+            "dionis_unseen10": (
+                torch.tensor(X_ub_tr, dtype=torch.float32),
+                torch.tensor(y_all[ub_tr] - 120, dtype=torch.long),
+                torch.tensor(X_ub_te, dtype=torch.float32),
+                torch.tensor(y_all[ub_te] - 120, dtype=torch.long),
+            ),
+        },
+    }
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+def load_tabular_helena(seed: int = 42) -> dict[str, Any]:
+    """Load/prepare compact cached Helena 100-class long-tail tabular benchmark + Dionis-27 Far-OOD & Transfer."""
+    PREP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_p = PREP_CACHE_DIR / f"tabular_helena_s{seed}_v1.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    arff_p = _ensure_download("helena.arff", "https://openml.org/data/v1/download/19335692/helena.arff")
+    X_all, y_all = _parse_numeric_arff_class_first(arff_p)
+    rng = np.random.RandomState(seed)
+
+    # Stratified split: preserve exact long-tail proportions (~32k train / 10k test)
+    tr_idx, te_idx = [], []
+    for c in range(100):
+        ic = np.flatnonzero(y_all == c)
+        rng.shuffle(ic)
+        n_te = max(20, round(0.20 * len(ic)))
+        n_tr = min(len(ic) - n_te, max(60, round(0.55 * len(ic))))
+        te_idx.append(ic[:n_te])
+        tr_idx.append(ic[n_te : n_te + n_tr])
+    tr_i = np.concatenate(tr_idx)
+    te_i = np.concatenate(te_idx)
+    rng.shuffle(tr_i)
+    rng.shuffle(te_i)
+
+    X_tr, X_te = _standardize_tabular(X_all[tr_i], X_all[te_i])
+    y_tr = y_all[tr_i]
+    y_te = y_all[te_i]
+    f2c = _make_centroid_superclasses(X_tr, y_tr, n_classes=100, n_groups=20)
+
+    # Real cross-dataset Far-OOD & Transfer companion: Dionis first 27 standardized continuous features (10 classes)
+    dionis_b = load_tabular_dionis(seed=seed)
+    X_d_tr, y_d_tr, X_d_te, y_d_te = dionis_b["transfer"]["dionis_unseen10"]
+    X_d27_tr = X_d_tr[:, :27].clone()
+    X_d27_te = X_d_te[:, :27].clone()
+
+    # Controlled off-manifold Near-OOD: convex interpolations between distant classes
+    rng_m = np.random.RandomState(seed + 19)
+    n_mix = min(3000, len(X_te))
+    i1 = rng_m.choice(len(X_te), size=n_mix, replace=False)
+    i2 = rng_m.choice(len(X_te), size=n_mix, replace=False)
+    X_mix = 0.5 * X_te[i1] + 0.5 * X_te[i2]
+
+    bundle = {
+        "X_train": torch.tensor(X_tr, dtype=torch.float32),
+        "y_train": torch.tensor(y_tr, dtype=torch.long),
+        "X_test": torch.tensor(X_te, dtype=torch.float32),
+        "y_test": torch.tensor(y_te, dtype=torch.long),
+        "fine_to_coarse": torch.tensor(f2c, dtype=torch.long),
+        "ood_real": {
+            "off_manifold_mix": torch.tensor(X_mix, dtype=torch.float32),
+            "dionis_27_far": X_d27_te[:3000],
+        },
+        "transfer": {
+            "dionis27_10cls": (X_d27_tr, y_d_tr, X_d27_te, y_d_te),
+        },
+    }
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+def _parse_wisdm_device_windows(
+    z_in: zipfile.ZipFile,
+    device_name: str,
+    win_len: int = 100,
+    step: int = 100,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parse WISDM v2 raw accel+gyro streams for 'watch' or 'phone' into synchronized (N, 6, 100) windows."""
+    act_codes = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P", "Q", "R", "S"]
+    act_map = {a: i for i, a in enumerate(act_codes)}
+
+    accel_files = sorted(n for n in z_in.namelist() if f"/raw/{device_name}/accel/" in n and n.endswith(".txt"))
+    gyro_files = sorted(n for n in z_in.namelist() if f"/raw/{device_name}/gyro/" in n and n.endswith(".txt"))
+    gyro_by_subj = {Path(g).stem.split("_")[1]: g for g in gyro_files}
+
+    def _read_by_act(member: str) -> dict[str, np.ndarray]:
+        per_act: dict[str, list[tuple[float, float, float]]] = {}
+        raw_txt = z_in.read(member).decode("utf-8", errors="ignore")
+        for line in raw_txt.splitlines():
+            s = line.strip().rstrip(";")
+            if not s:
+                continue
+            parts = s.split(",")
+            if len(parts) < 6:
+                continue
+            act = parts[1].strip()
+            if act not in act_map:
+                continue
+            try:
+                per_act.setdefault(act, []).append((float(parts[3]), float(parts[4]), float(parts[5])))
+            except ValueError:
+                continue
+        return {k: np.asarray(v, dtype=np.float32) for k, v in per_act.items() if len(v) >= win_len}
+
+    xs, ys, subjs = [], [], []
+    for af in accel_files:
+        sid = Path(af).stem.split("_")[1]
+        if sid not in gyro_by_subj:
+            continue
+        a_dict = _read_by_act(af)
+        g_dict = _read_by_act(gyro_by_subj[sid])
+        sid_int = int(sid)
+        for act, a_arr in a_dict.items():
+            if act not in g_dict:
+                continue
+            g_arr = g_dict[act]
+            n_min = min(len(a_arr), len(g_arr))
+            if n_min < win_len:
+                continue
+            comb = np.concatenate([a_arr[:n_min], g_arr[:n_min]], axis=1)  # (T, 6)
+            for start in range(0, n_min - win_len + 1, step):
+                seg = comb[start : start + win_len].T  # (6, 100)
+                if np.isfinite(seg).all():
+                    xs.append(seg)
+                    ys.append(act_map[act])
+                    subjs.append(sid_int)
+    return np.stack(xs, axis=0), np.asarray(ys, dtype=np.int64), np.asarray(subjs, dtype=np.int64)
+
+
+def load_timeseries_wisdm_usc(seed: int = 42) -> dict[str, Any]:
+    """Load/prepare subject-disjoint WISDM Smartwatch 6x100 (18 activities) + WISDM Phone & MONSTER USCActivity."""
+    PREP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_p = PREP_CACHE_DIR / f"timeseries_wisdm_usc_s{seed}_v1.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    wisdm_zip = _ensure_download(
+        "wisdm_507.zip",
+        "https://archive.ics.uci.edu/static/public/507/wisdm+smartphone+and+smartwatch+activity+and+biometrics+dataset.zip",
+    )
+    usc_x_p = _ensure_download(
+        "USCActivity_X.npy",
+        "https://huggingface.co/datasets/monster-monash/USCActivity/resolve/main/USCActivity_X.npy",
+    )
+    usc_y_p = _ensure_download(
+        "USCActivity_y.npy",
+        "https://huggingface.co/datasets/monster-monash/USCActivity/resolve/main/USCActivity_y.npy",
+    )
+
+    with zipfile.ZipFile(wisdm_zip) as z_out:
+        inner_bytes = z_out.read("wisdm-dataset.zip")
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z_in:
+        Xw, yw, sw = _parse_wisdm_device_windows(z_in, "watch", win_len=100, step=50)
+        Xp, yp, sp = _parse_wisdm_device_windows(z_in, "phone", win_len=100, step=100)
+
+    # Strict subject-disjoint train/test split on WISDM Smartwatch (41 train subjects / 10 unseen test subjects)
+    uniq_s = np.unique(sw)
+    rng = np.random.RandomState(seed)
+    rng.shuffle(uniq_s)
+    n_te_s = max(8, len(uniq_s) // 5)
+    te_subjs = set(uniq_s[:n_te_s].tolist())
+    te_mask = np.array([int(s) in te_subjs for s in sw], dtype=bool)
+    tr_mask = ~te_mask
+
+    # Balance Smartwatch train/test cleanly (cap up to 1,200/cls train, 300/cls test if larger)
+    tr_idx, te_idx = [], []
+    for c in range(18):
+        ic_tr = np.flatnonzero(tr_mask & (yw == c))
+        ic_te = np.flatnonzero(te_mask & (yw == c))
+        rng.shuffle(ic_tr)
+        rng.shuffle(ic_te)
+        tr_idx.append(ic_tr[:1200])
+        te_idx.append(ic_te[:300])
+    tr_i = np.concatenate(tr_idx)
+    te_i = np.concatenate(te_idx)
+    rng.shuffle(tr_i)
+    rng.shuffle(te_i)
+
+    # WISDM Smartphone companion (subject-disjoint 2k train / 3k test for cross-device transfer + 3k Near-OOD)
+    p_te_mask = np.array([int(s) in te_subjs for s in sp], dtype=bool)
+    p_tr_i = np.flatnonzero(~p_te_mask)
+    p_te_i = np.flatnonzero(p_te_mask)
+    rng.shuffle(p_tr_i)
+    rng.shuffle(p_te_i)
+    p_tr_i = p_tr_i[:2500]
+    p_te_i = p_te_i[:3000]
+
+    # MONSTER USCActivity companion (6x100, 12 classes: balanced 2,400 train / 3,000 test)
+    X_usc = np.load(usc_x_p).astype(np.float32)
+    y_usc = np.load(usc_y_p).astype(np.int64)
+    u_tr_parts, u_te_parts = [], []
+    for c in range(12):
+        ic = np.flatnonzero(y_usc == c)
+        rng.shuffle(ic)
+        u_tr_parts.append(ic[:200])
+        u_te_parts.append(ic[200:450])
+    u_tr_i = np.concatenate(u_tr_parts)
+    u_te_i = np.concatenate(u_te_parts)
+    rng.shuffle(u_tr_i)
+    rng.shuffle(u_te_i)
+
+    # Standardize ALL streams with Smartwatch training channel stats (zero OOD normalization shortcut!)
+    X_tr, X_te, X_ph_tr, X_ph_te, X_usc_tr, X_usc_te = _standardize_timeseries(
+        Xw[tr_i], Xw[te_i], Xp[p_tr_i], Xp[p_te_i], X_usc[u_tr_i], X_usc[u_te_i]
+    )
+
+    # Semantic activity supergroups for realistic asymmetric label noise & supergroup-disjoint few-shot:
+    # 0=Locomotion (A,B,C), 1=Static/Desk (D,E,F,P), 2=Eating/Drinking (H,I,J,K,L), 3=Sports/ActiveHand (G,M,O,Q,R,S)
+    f2c = np.array([0, 0, 0, 1, 1, 1, 3, 2, 2, 2, 2, 2, 3, 3, 1, 3, 3, 3], dtype=np.int64)
+
+    bundle = {
+        "X_train": torch.tensor(X_tr, dtype=torch.float32),
+        "y_train": torch.tensor(yw[tr_i], dtype=torch.long),
+        "X_test": torch.tensor(X_te, dtype=torch.float32),
+        "y_test": torch.tensor(yw[te_i], dtype=torch.long),
+        "fine_to_coarse": torch.tensor(f2c, dtype=torch.long),
+        "ood_real": {
+            "wisdm_phone_device": torch.tensor(X_ph_te[:3000], dtype=torch.float32),
+            "usc_activity_far": torch.tensor(X_usc_te[:3000], dtype=torch.float32),
+        },
+        "transfer": {
+            "wisdm_phone_18cls": (
+                torch.tensor(X_ph_tr, dtype=torch.float32),
+                torch.tensor(yp[p_tr_i], dtype=torch.long),
+                torch.tensor(X_ph_te, dtype=torch.float32),
+                torch.tensor(yp[p_te_i], dtype=torch.long),
+            ),
+            "usc_activity_12cls": (
+                torch.tensor(X_usc_tr, dtype=torch.float32),
+                torch.tensor(y_usc[u_tr_i], dtype=torch.long),
+                torch.tensor(X_usc_te, dtype=torch.float32),
+                torch.tensor(y_usc[u_te_i], dtype=torch.long),
+            ),
+        },
+    }
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+def load_timeseries_satellite(seed: int = 42) -> dict[str, Any]:
+    """Load/prepare Sentinel-2 S2Agri (20 balanced crops, 10x24) + unseen rare crops Near-OOD & Tiselac Transfer."""
+    PREP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_p = PREP_CACHE_DIR / f"timeseries_satellite_s{seed}_v1.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    s2_x_p = _ensure_download(
+        "S2Agri_X.npy",
+        "https://huggingface.co/datasets/monster-monash/S2Agri-10pc-34/resolve/main/S2Agri-10pc-34_X.npy",
+    )
+    s2_y_p = _ensure_download(
+        "S2Agri_y.npy",
+        "https://huggingface.co/datasets/monster-monash/S2Agri-10pc-34/resolve/main/S2Agri-10pc-34_y.npy",
+    )
+    ti_x_p = _ensure_download(
+        "Tiselac_X.npy",
+        "https://huggingface.co/datasets/monster-monash/Tiselac/resolve/main/Tiselac_X.npy",
+    )
+    ti_y_p = _ensure_download(
+        "Tiselac_y.npy",
+        "https://huggingface.co/datasets/monster-monash/Tiselac/resolve/main/Tiselac_y.npy",
+    )
+
+    sx = np.load(s2_x_p, mmap_mode="r")
+    sy = np.load(s2_y_p)
+    u, cnt = np.unique(sy, return_counts=True)
+    order = np.argsort(-cnt)
+    id_classes = [int(u[i]) for i in order[:20]]    # all 20 have >= 2,518 samples!
+    ood_classes = [int(u[i]) for i in order[20:]]   # 9 unseen rare crop classes -> real Near-OOD!
+
+    rng = np.random.RandomState(seed)
+    tr_parts, te_parts = [], []
+    y_tr_list, y_te_list = [], []
+    for new_c, orig_c in enumerate(id_classes):
+        ic = np.flatnonzero(sy == orig_c)
+        rng.shuffle(ic)
+        tr_parts.append(np.asarray(sx[ic[:1250]], dtype=np.float32))
+        te_parts.append(np.asarray(sx[ic[1250:1500]], dtype=np.float32))
+        y_tr_list.append(np.full(1250, new_c, dtype=np.int64))
+        y_te_list.append(np.full(250, new_c, dtype=np.int64))
+
+    X_tr_raw = np.concatenate(tr_parts, axis=0)
+    y_tr = np.concatenate(y_tr_list, axis=0)
+    X_te_raw = np.concatenate(te_parts, axis=0)
+    y_te = np.concatenate(y_te_list, axis=0)
+    p_tr = rng.permutation(len(y_tr))
+    p_te = rng.permutation(len(y_te))
+    X_tr_raw, y_tr = X_tr_raw[p_tr], y_tr[p_tr]
+    X_te_raw, y_te = X_te_raw[p_te], y_te[p_te]
+
+    # Unseen rare crop classes (Near-OOD)
+    ood_idx = np.flatnonzero(np.isin(sy, ood_classes))
+    rng.shuffle(ood_idx)
+    X_rare_raw = np.asarray(sx[ood_idx[:3000]], dtype=np.float32)
+
+    # Tiselac (10 bands x 23 -> linearly resampled to 24 dates, 9 land-cover classes)
+    tx_raw = np.load(ti_x_p).astype(np.float32)
+    ty_all = np.load(ti_y_p).astype(np.int64)
+    # Remap Tiselac labels to 0..8
+    u_ti = np.unique(ty_all)
+    ti_map = {int(v): i for i, v in enumerate(u_ti)}
+    ty_all = np.array([ti_map[int(v)] for v in ty_all], dtype=np.int64)
+    t_tr_idx, t_te_idx = [], []
+    for c in range(len(u_ti)):
+        ic = np.flatnonzero(ty_all == c)
+        rng.shuffle(ic)
+        t_tr_idx.append(ic[:250])
+        t_te_idx.append(ic[250:550])
+    t_tr_i = np.concatenate(t_tr_idx)
+    t_te_i = np.concatenate(t_te_idx)
+    rng.shuffle(t_tr_i)
+    rng.shuffle(t_te_i)
+
+    def _resample_23_to_24(arr: np.ndarray) -> np.ndarray:
+        t = torch.tensor(arr, dtype=torch.float32)
+        return F.interpolate(t, size=24, mode="linear", align_corners=True).numpy()
+
+    X_ti_tr_raw = _resample_23_to_24(tx_raw[t_tr_i])
+    X_ti_te_raw = _resample_23_to_24(tx_raw[t_te_i])
+
+    # Log1p compression for positive optical reflectance + per-band z-scoring
+    X_tr_log = np.log1p(np.maximum(X_tr_raw, 0.0))
+    X_te_log = np.log1p(np.maximum(X_te_raw, 0.0))
+    X_rare_log = np.log1p(np.maximum(X_rare_raw, 0.0))
+    # Tiselac contains NDVI/band indices including negatives -> signed log1p
+    X_ti_tr_log = np.sign(X_ti_tr_raw) * np.log1p(np.abs(X_ti_tr_raw))
+    X_ti_te_log = np.sign(X_ti_te_raw) * np.log1p(np.abs(X_ti_te_raw))
+
+    X_tr, X_te, X_rare = _standardize_timeseries(X_tr_log, X_te_log, X_rare_log)
+    # For cross-sensor Tiselac: standardize with own stats for Transfer (and S2 stats for OOD? Wait: S2 vs Tiselac
+    # have different sensor units, so normalize Tiselac per-band to zero-mean/unit-std so OOD tests temporal-spectral
+    # dynamics rather than trivial DC unit offset!)
+    X_ti_tr, X_ti_te = _standardize_timeseries(X_ti_tr_log, X_ti_te_log)
+
+    f2c = _make_centroid_superclasses(X_tr, y_tr, n_classes=20, n_groups=5)
+
+    bundle = {
+        "X_train": torch.tensor(X_tr, dtype=torch.float32),
+        "y_train": torch.tensor(y_tr, dtype=torch.long),
+        "X_test": torch.tensor(X_te, dtype=torch.float32),
+        "y_test": torch.tensor(y_te, dtype=torch.long),
+        "fine_to_coarse": torch.tensor(f2c, dtype=torch.long),
+        "ood_real": {
+            "s2agri_unseen_crops": torch.tensor(X_rare, dtype=torch.float32),
+            "tiselac_landsat_far": torch.tensor(X_ti_te[:3000], dtype=torch.float32),
+        },
+        "transfer": {
+            "tiselac_9cls": (
+                torch.tensor(X_ti_tr, dtype=torch.float32),
+                torch.tensor(ty_all[t_tr_i], dtype=torch.long),
+                torch.tensor(X_ti_te, dtype=torch.float32),
+                torch.tensor(ty_all[t_te_i], dtype=torch.long),
+            ),
+        },
+    }
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+def load_multimodal_dataset(dataset_key: str, seed: int = 42) -> dict[str, Any]:
+    """Dispatch loader for any of the four multimodal benchmark datasets."""
+    if dataset_key == "tabular_dionis":
+        return load_tabular_dionis(seed=seed)
+    if dataset_key == "tabular_helena":
+        return load_tabular_helena(seed=seed)
+    if dataset_key == "timeseries_wisdm_usc":
+        return load_timeseries_wisdm_usc(seed=seed)
+    if dataset_key == "timeseries_satellite":
+        return load_timeseries_satellite(seed=seed)
+    raise ValueError(f"Unknown dataset_key: {dataset_key}")
+
+
+def build_modality_synthetic_ood(
+    X_id_test: torch.Tensor,
+    modality: str,
+    n_per_set: int = 2000,
+    seed: int = 42,
+) -> dict[str, torch.Tensor]:
+    """Build 4 controlled structural OOD suites tailored to tabular or multivariate time-series geometry."""
+    rng = np.random.RandomState(seed)
+    n_use = min(int(n_per_set), X_id_test.shape[0])
+    idx = rng.choice(X_id_test.shape[0], size=n_use, replace=False)
+    x_sub = X_id_test[idx].clone()
+    gen = torch.Generator().manual_seed(seed + 17)
+
+    if modality == "tabular":
+        # 1. Feature-Permutation Jigsaw (preserves marginal distribution, breaks joint correlation manifold!)
+        x_perm = x_sub.clone()
+        d = x_perm.shape[1]
+        for j in range(d):
+            p = torch.as_tensor(rng.permutation(n_use), dtype=torch.long)
+            x_perm[:, j] = x_sub[p, j]
+        # 2. Global sign-reflection (-x)
+        x_flip = -x_sub
+        # 3. Isotropic standard Gaussian N(0, 1)
+        x_gn = torch.randn(x_sub.shape, generator=gen, dtype=x_sub.dtype)
+        # 4. Heavy-tail / extrapolation shift N(0, 2.2^2)
+        x_ext = 2.2 * torch.randn(x_sub.shape, generator=gen, dtype=x_sub.dtype)
+        return {
+            "feature_jigsaw": x_perm,
+            "sign_flip": x_flip,
+            "gaussian_noise": x_gn,
+            "tail_extrap": x_ext,
+        }
+
+    # Time Series (N, C, T)
+    # 1. Time-Reversed trajectories (identical amplitude distribution, reversed arrow of time)
+    x_rev = torch.flip(x_sub, dims=[-1])
+    # 2. 4-Segment Temporal Jigsaw (preserves per-channel stats, breaks temporal continuity)
+    t_len = x_sub.shape[-1]
+    n_seg = 4
+    seg_w = t_len // n_seg
+    x_jig = x_sub.clone()
+    if seg_w >= 2:
+        segs = x_sub[:, :, : n_seg * seg_w].reshape(n_use, x_sub.shape[1], n_seg, seg_w)
+        out_segs = segs.clone()
+        for i in range(n_use):
+            p = torch.as_tensor(rng.permutation(n_seg), dtype=torch.long)
+            out_segs[i] = segs[i, :, p, :]
+        x_jig[:, :, : n_seg * seg_w] = out_segs.reshape(n_use, x_sub.shape[1], n_seg * seg_w)
+    # 3. Gaussian White Noise N(0, 1)
+    x_gn = torch.randn(x_sub.shape, generator=gen, dtype=x_sub.dtype)
+    # 4. Smooth low-frequency sinusoidal waves
+    t_grid = torch.linspace(0.0, 2.0 * math.pi, t_len, dtype=x_sub.dtype)
+    freqs = torch.tensor(rng.uniform(1.0, 4.5, size=(n_use, x_sub.shape[1], 1)), dtype=x_sub.dtype)
+    phases = torch.tensor(rng.uniform(0.0, 2.0 * math.pi, size=(n_use, x_sub.shape[1], 1)), dtype=x_sub.dtype)
+    x_sine = 1.4 * torch.sin(freqs * t_grid[None, None, :] + phases)
+    return {
+        "time_reverse": x_rev,
+        "segment_jigsaw": x_jig,
+        "gaussian_noise": x_gn,
+        "smooth_sine": x_sine,
+    }
+
+
+def apply_modality_corruption(
+    X: torch.Tensor,
+    modality: str,
+    corruption: str,
+    severity: int,
+    seed: int = 42,
+) -> torch.Tensor:
+    """Apply deterministic severity 1..5 domain-native corruption to standardized tabular or time-series tensors."""
+    if severity < 1 or severity > 5:
+        raise ValueError(f"severity must be 1..5, got {severity}")
+    s_idx = severity - 1
+    gen = torch.Generator(device=X.device).manual_seed(seed + 131 * severity)
+
+    if modality == "tabular":
+        n_b, d = X.shape
+        if corruption == "gaussian_noise":
+            sig = (0.12, 0.25, 0.42, 0.65, 0.95)[s_idx]
+            return X + sig * torch.randn(X.shape, generator=gen, dtype=X.dtype, device=X.device)
+        if corruption == "heavy_tail_noise":
+            sig = (0.10, 0.22, 0.38, 0.60, 0.90)[s_idx]
+            # Student-t(df=3) approximation via Z / sqrt(chi2_3 / 3)
+            z = torch.randn(X.shape, generator=gen, dtype=X.dtype, device=X.device)
+            c2 = torch.randn((n_b, d, 3), generator=gen, dtype=X.dtype, device=X.device).pow(2).mean(dim=-1).clamp(min=0.1)
+            return torch.clamp(X + sig * (z / torch.sqrt(c2)), -12.0, 12.0)
+        if corruption == "impulse_spike":
+            prob = (0.02, 0.05, 0.10, 0.16, 0.24)[s_idx]
+            u = torch.rand(X.shape, generator=gen, dtype=X.dtype, device=X.device)
+            spikes = torch.sign(torch.randn(X.shape, generator=gen, dtype=X.dtype, device=X.device)) * 3.5
+            return torch.where(u < prob, spikes, X)
+        if corruption == "quantize_round":
+            step = (0.25, 0.50, 0.85, 1.25, 1.80)[s_idx]
+            return torch.round(X / step) * step
+        if corruption == "feature_mix_blur":
+            alpha = (0.10, 0.22, 0.36, 0.52, 0.70)[s_idx]
+            rolled = 0.5 * (torch.roll(X, shifts=1, dims=1) + torch.roll(X, shifts=-1, dims=1))
+            return (1.0 - alpha) * X + alpha * rolled
+        if corruption == "global_scale":
+            # Uniform multiplicative gain (direct conformal/scale-invariance test!)
+            fac = (0.82, 0.68, 0.52, 0.38, 0.25)[s_idx]
+            return X * fac
+        if corruption == "feature_shift":
+            delta = (0.20, 0.40, 0.65, 0.95, 1.30)[s_idx]
+            return X + delta
+        if corruption == "power_warp":
+            gam = (1.18, 1.38, 1.62, 1.90, 2.25)[s_idx]
+            return torch.sign(X) * (X.abs().clamp(min=1e-5).pow(gam))
+        if corruption == "channel_gain":
+            # Per-feature multiplicative calibration drift
+            spread = (0.20, 0.38, 0.56, 0.74, 0.90)[s_idx]
+            g_vec = torch.linspace(1.0 + spread, max(0.10, 1.0 - spread), d, dtype=X.dtype, device=X.device)
+            return X * g_vec.unsqueeze(0)
+        if corruption == "feature_dropout":
+            prob = (0.06, 0.14, 0.24, 0.36, 0.50)[s_idx]
+            keep = (torch.rand(X.shape, generator=gen, dtype=X.dtype, device=X.device) >= prob).to(X.dtype)
+            return X * keep
+        raise ValueError(f"Unknown tabular corruption: {corruption}")
+
+    # Time Series (N, C, T)
+    n_b, c_ch, t_len = X.shape
+    if corruption == "gaussian_noise":
+        sig = (0.12, 0.25, 0.42, 0.65, 0.95)[s_idx]
+        return X + sig * torch.randn(X.shape, generator=gen, dtype=X.dtype, device=X.device)
+    if corruption == "impulse_spike":
+        prob = (0.015, 0.035, 0.07, 0.12, 0.18)[s_idx]
+        u = torch.rand(X.shape, generator=gen, dtype=X.dtype, device=X.device)
+        spikes = torch.sign(torch.randn(X.shape, generator=gen, dtype=X.dtype, device=X.device)) * 3.5
+        return torch.where(u < prob, spikes, X)
+    if corruption == "baseline_wander":
+        amp = (0.25, 0.50, 0.80, 1.15, 1.55)[s_idx]
+        t_grid = torch.linspace(0.0, 2.0 * math.pi, t_len, dtype=X.dtype, device=X.device)
+        phase = 2.0 * math.pi * torch.rand((n_b, c_ch, 1), generator=gen, dtype=X.dtype, device=X.device)
+        return X + amp * torch.sin(t_grid[None, None, :] + phase)
+    if corruption == "gaussian_smooth":
+        sig = (0.6, 1.0, 1.5, 2.2, 3.2)[s_idx]
+        k = min(t_len if t_len % 2 == 1 else t_len - 1, 5 if severity <= 2 else (7 if severity <= 4 else 11))
+        coords = torch.arange(k, dtype=X.dtype, device=X.device) - (k - 1) / 2.0
+        g1d = torch.exp(-0.5 * (coords / sig) ** 2)
+        g1d = (g1d / g1d.sum()).view(1, 1, k).expand(c_ch, 1, k)
+        return F.conv1d(F.pad(X, (k // 2, k // 2), mode="reflect"), g1d, groups=c_ch)
+    if corruption == "temporal_downsample":
+        frac = (0.75, 0.55, 0.40, 0.28, 0.18)[s_idx]
+        sz = max(3, round(t_len * frac))
+        down = F.interpolate(X, size=sz, mode="linear", align_corners=False)
+        return F.interpolate(down, size=t_len, mode="nearest")
+    if corruption == "amplitude_scale":
+        # Global multiplicative sensor gain (conformal test!)
+        fac = (0.80, 0.64, 0.48, 0.34, 0.22)[s_idx]
+        return X * fac
+    if corruption == "baseline_offset":
+        delta = (0.20, 0.42, 0.68, 0.98, 1.35)[s_idx]
+        return X + delta
+    if corruption == "power_warp":
+        gam = (1.18, 1.38, 1.62, 1.90, 2.25)[s_idx]
+        return torch.sign(X) * (X.abs().clamp(min=1e-5).pow(gam))
+    if corruption == "channel_gain":
+        spread = (0.22, 0.40, 0.58, 0.76, 0.90)[s_idx]
+        g_vec = torch.linspace(1.0 + spread, max(0.10, 1.0 - spread), c_ch, dtype=X.dtype, device=X.device)
+        return X * g_vec.view(1, c_ch, 1)
+    if corruption == "segment_dropout":
+        frac = (0.08, 0.16, 0.26, 0.38, 0.52)[s_idx]
+        drop_len = max(1, round(t_len * frac))
+        out = X.clone()
+        starts = torch.randint(0, max(1, t_len - drop_len + 1), (n_b,), generator=gen)
+        for i in range(n_b):
+            st = int(starts[i].item())
+            out[i, :, st : st + drop_len] = 0.0
+        return out
+    raise ValueError(f"Unknown time-series corruption: {corruption}")
