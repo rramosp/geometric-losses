@@ -40,7 +40,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -367,7 +367,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -826,7 +826,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -1197,7 +1197,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -1487,7 +1487,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -1816,10 +1816,14 @@ for label, (mdl, col) in models_dict.items():
         K_l = compute_layer_geometry(mdl, X_test, layer_idx=l_idx, metric_mode=mode)["K"].detach()
         gap = (torch.arcsinh(K_l[y_test == (N_CLASSES - 1)]).mean() - torch.arcsinh(K_l[y_test == 0]).mean()).item()
         k_gaps.append(gap)
-    axes[0].plot(layers_list, k_gaps, "o-", lw=2, color=col, label=label)
+    is_ce = "Cross-Entropy" in label
+    lw_c = 3.5 if is_ce else 1.8
+    alp_c = 1.0 if is_ce else 0.80
+    zo_c = 10 if is_ce else 4
+    axes[0].plot(layers_list, k_gaps, "o-", lw=lw_c, ms=(6.0 if is_ce else 4.5), color=col, alpha=alp_c, zorder=zo_c, label=label)
 
     evals_theta = compute_param_pullback_spectrum(mdl, X_train[:120])
-    axes[1].plot(range(1, len(evals_theta) + 1), evals_theta, lw=2, color=col, label=label)
+    axes[1].plot(range(1, len(evals_theta) + 1), evals_theta, lw=lw_c, color=col, alpha=alp_c, zorder=zo_c, label=label)
 
 axes[0].axhline(0.0, color="k", lw=1, ls=":")
 axes[0].set_xticks(layers_list)
@@ -1880,9 +1884,10 @@ for label, (mdl, col) in models_dict.items():
     vals_str = " ".join(f"{vg:+8.3f}" for vg in vol_gaps)
     print(f"{label:<34} | {vals_str}")
 
-    axes[0].plot(layers_list, vol_c1_means, "o-", lw=2.0, color=col, label=f"{label} (Class {N_CLASSES - 1})")
-    axes[0].plot(layers_list, vol_c0_means, "s--", lw=1.6, color=col, alpha=0.75, label=f"{label} (Class 0)")
-    axes[1].plot(layers_list, vol_gaps, "o-", lw=2.2, color=col, label=label)
+    is_ce = "Cross-Entropy" in label
+    axes[0].plot(layers_list, vol_c1_means, "o-", lw=(3.4 if is_ce else 1.9), color=col, alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4), label=f"{label} (Class {N_CLASSES - 1})")
+    axes[0].plot(layers_list, vol_c0_means, "s--", lw=(2.6 if is_ce else 1.5), color=col, alpha=(0.95 if is_ce else 0.65), zorder=(9 if is_ce else 3), label=f"{label} (Class 0)")
+    axes[1].plot(layers_list, vol_gaps, "o-", lw=(3.5 if is_ce else 1.9), ms=(6.0 if is_ce else 4.5), color=col, alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4), label=label)
 
 axes[0].axhline(0.0, color="k", lw=1.0, ls=":")
 axes[0].set_xticks(layers_list)
@@ -1942,8 +1947,9 @@ for label, (mdl, col) in models_dict.items():
 
     print(f"{label:<34} | {aniso_gaps[0]:+12.3f} {aniso_gaps[mid_idx]:+12.3f} {aniso_gaps[-1]:+12.3f} | {log_conds[-1]:15.3f}")
 
-    axes[0].plot(layers_list, aniso_gaps, "o-", lw=2.2, color=col, label=label)
-    axes[1].plot(layers_list, log_conds, "s-", lw=2.2, color=col, label=label)
+    is_ce = "Cross-Entropy" in label
+    axes[0].plot(layers_list, aniso_gaps, "o-", lw=(3.5 if is_ce else 1.9), ms=(6.0 if is_ce else 4.5), color=col, alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4), label=label)
+    axes[1].plot(layers_list, log_conds, "s-", lw=(3.5 if is_ce else 1.9), ms=(6.0 if is_ce else 4.5), color=col, alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4), label=label)
 
 axes[0].axhline(0.0, color="k", lw=1.0, ls=":")
 axes[0].set_xticks(layers_list)
@@ -2075,7 +2081,8 @@ memories = [r["mb"] for r in results]
 
 fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.6))
 
-bars0 = axes[0].bar(names, latencies, color=colors, edgecolor="k", alpha=0.88, width=0.58)
+bars0 = axes[0].bar(names, latencies, color=colors, edgecolor="k", alpha=0.80, width=0.58)
+bars0[0].set_alpha(1.0); bars0[0].set_edgecolor("#111111"); bars0[0].set_linewidth(2.2)
 axes[0].set_yscale("log")
 axes[0].set_ylabel("Forward + Backward Latency (ms / step, log scale)")
 axes[0].set_title("Computational Cost per Training Step")
@@ -2084,7 +2091,8 @@ for b, val in zip(bars0, latencies):
     axes[0].text(b.get_x() + b.get_width() / 2, val * 1.15, f"{val:.2f} ms", ha="center", va="bottom", fontsize=9, fontweight="bold")
 axes[0].set_ylim(0.3, max(latencies) * 2.5)
 
-bars1 = axes[1].bar(names, memories, color=colors, edgecolor="k", alpha=0.88, width=0.58)
+bars1 = axes[1].bar(names, memories, color=colors, edgecolor="k", alpha=0.80, width=0.58)
+bars1[0].set_alpha(1.0); bars1[0].set_edgecolor("#111111"); bars1[0].set_linewidth(2.2)
 axes[1].set_yscale("log")
 axes[1].set_ylabel("Step Tensor Memory Allocation (MB, log scale)")
 axes[1].set_title("Memory Cost per Training Step")
@@ -2094,8 +2102,9 @@ for b, val in zip(bars1, memories):
 axes[1].set_ylim(0.15, max(memories) * 3.0)
 
 for r in results:
-    bubble_size = max(np.sqrt(r["mb"]) * 55.0, 90.0)
-    axes[2].scatter(r["ms"], r["mb"], s=bubble_size, color=r["color"], edgecolors="k", linewidth=1.5, alpha=0.85, label=f"{r['clean_name']} ({r['nodes']} nodes)")
+    is_ce = "Cross-Entropy" in r["clean_name"]
+    bubble_size = max(np.sqrt(r["mb"]) * 55.0, 140.0 if is_ce else 90.0)
+    axes[2].scatter(r["ms"], r["mb"], s=bubble_size, color=r["color"], edgecolors="k", linewidth=(2.2 if is_ce else 1.1), alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4), label=f"{r['clean_name']} ({r['nodes']} nodes)")
     axes[2].annotate(f"{r['nodes']} nodes\n({r['acc']:.1f}% acc)", (r["ms"], r["mb"]), textcoords="offset points", xytext=(8, -6), fontsize=8.5)
 
 axes[2].set_xscale("log")
@@ -2252,7 +2261,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -2995,7 +3004,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -3271,10 +3280,12 @@ cols_sub = [r["color"] for r in plot_subset]
 ms_sub = [r["ms"] for r in plot_subset]
 mb_sub = [r["mb"] for r in plot_subset]
 
-bars0 = axes[0].barh(y_idx, ms_sub, color=cols_sub, edgecolor="k", alpha=0.88, height=0.65)
+bars0 = axes[0].barh(y_idx, ms_sub, color=cols_sub, edgecolor="k", alpha=0.80, height=0.65)
+bars0[0].set_alpha(1.0); bars0[0].set_edgecolor("#111111"); bars0[0].set_linewidth(2.2)
 axes[0].set_xscale("log")
 axes[0].set_yticks(y_idx)
 axes[0].set_yticklabels(short_labels, fontsize=8.5)
+axes[0].get_yticklabels()[0].set_fontweight("bold")
 axes[0].invert_yaxis()
 axes[0].set_xlabel("Step Latency (ms / SGD step, log scale)")
 axes[0].set_title("Compute Cost per Training Step")
@@ -3283,7 +3294,8 @@ axes[0].grid(axis="x", alpha=0.3, which="both")
 for b, v in zip(bars0, ms_sub):
     axes[0].text(v * 1.12, b.get_y() + b.get_height() / 2, f"{v:.2f} ms", va="center", fontsize=8, fontweight="bold")
 
-bars1 = axes[1].barh(y_idx, mb_sub, color=cols_sub, edgecolor="k", alpha=0.88, height=0.65)
+bars1 = axes[1].barh(y_idx, mb_sub, color=cols_sub, edgecolor="k", alpha=0.80, height=0.65)
+bars1[0].set_alpha(1.0); bars1[0].set_edgecolor("#111111"); bars1[0].set_linewidth(2.2)
 axes[1].set_xscale("log")
 axes[1].set_yticks(y_idx)
 axes[1].set_yticklabels([""] * len(plot_subset))
@@ -3296,9 +3308,10 @@ for b, v in zip(bars1, mb_sub):
     axes[1].text(v * 1.12, b.get_y() + b.get_height() / 2, f"{v:.2f} MB", va="center", fontsize=8, fontweight="bold")
 
 for rec in bench_records:
-    marker = "*" if rec["group"] == "Baseline" else ("D" if rec["order"] != "1st" else "o")
-    sz = 220 if rec["group"] == "Baseline" else max(rec["nodes"] * 0.22, 65)
-    axes[2].scatter(rec["ms"], rec["mb"], s=sz, c=rec["color"], marker=marker, edgecolors="k", lw=1.2, alpha=0.88)
+    is_ce = rec["group"] == "Baseline"
+    marker = "*" if is_ce else ("D" if rec["order"] != "1st" else "o")
+    sz = 260 if is_ce else max(rec["nodes"] * 0.22, 65)
+    axes[2].scatter(rec["ms"], rec["mb"], s=sz, c=rec["color"], marker=marker, edgecolors="k", lw=(2.0 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4))
 
 for i in [0, 1, 3, 9, 10, 11, 12]:
     r = bench_records[i]
@@ -3485,12 +3498,12 @@ task_titles = {
 }
 
 for col_idx, t_name in enumerate(["volume", "anisotropy", "curvature"]):
-    axes[0, col_idx].plot(ce_hist["epochs"], ce_hist["acc"], "k:", lw=2.0, label="Baseline: SGD + Cross-Entropy")
-    axes[1, col_idx].plot(np.maximum(ce_hist["time_ms"], 1.0), ce_hist["acc"], "k:", lw=2.0, label="Baseline: SGD + Cross-Entropy")
+    axes[0, col_idx].plot(ce_hist["epochs"], ce_hist["acc"], "k--", lw=3.6, alpha=1.0, zorder=12, label="Baseline: SGD + Cross-Entropy")
+    axes[1, col_idx].plot(np.maximum(ce_hist["time_ms"], 1.0), ce_hist["acc"], "k--", lw=3.6, alpha=1.0, zorder=12, label="Baseline: SGD + Cross-Entropy")
 
     for mode_key, (_, h_tr, label, col, ls) in trained_models[t_name].items():
-        axes[0, col_idx].plot(h_tr["epochs"], h_tr["acc"], color=col, ls=ls, lw=2.1, label=label)
-        axes[1, col_idx].plot(np.maximum(h_tr["time_ms"], 1.0), h_tr["acc"], color=col, ls=ls, lw=2.1, label=label)
+        axes[0, col_idx].plot(h_tr["epochs"], h_tr["acc"], color=col, ls=ls, lw=1.9, alpha=0.80, zorder=4, label=label)
+        axes[1, col_idx].plot(np.maximum(h_tr["time_ms"], 1.0), h_tr["acc"], color=col, ls=ls, lw=1.9, alpha=0.80, zorder=4, label=label)
 
     axes[0, col_idx].set_title(task_titles[t_name])
     axes[0, col_idx].set_xlabel("SGD Training Epoch")
@@ -3884,7 +3897,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -4349,11 +4362,14 @@ style_map = {
 
 fig, axes = plt.subplots(1, 3, figsize=(17.0, 4.5))
 for m_name, (col, ls) in style_map.items():
-    lw = 2.6 if "Coupled NGD" in m_name else 2.0
+    is_ce = "Cross-Entropy" in m_name
+    lw = 3.6 if is_ce else (2.2 if "Coupled NGD" in m_name else 1.8)
+    alp = 1.0 if is_ce else 0.80
+    zo = 12 if is_ce else 4
     c3 = res_tri[m_name][1]
     c4 = res_tet[m_name][1]
-    axes[0].plot([p[0] for p in c3], [p[1] for p in c3], color=col, ls=ls, lw=lw, label=m_name)
-    axes[1].plot([p[0] for p in c4], [p[1] for p in c4], color=col, ls=ls, lw=lw, label=m_name)
+    axes[0].plot([p[0] for p in c3], [p[1] for p in c3], color=col, ls=("--" if is_ce else ls), lw=lw, alpha=alp, zorder=zo, label=m_name)
+    axes[1].plot([p[0] for p in c4], [p[1] for p in c4], color=col, ls=("--" if is_ce else ls), lw=lw, alpha=alp, zorder=zo, label=m_name)
 
 axes[0].set_title("3-Class Triple-Junction Convergence")
 axes[0].set_xlabel("Optimization Step")
@@ -4370,9 +4386,15 @@ axes[1].grid(alpha=0.3)
 names_bar = list(res_cfg.keys())
 vals_bar = [res_cfg[k][0] for k in names_bar]
 cols_bar = [style_map[k][0] for k in names_bar]
-bars = axes[2].barh(range(len(names_bar)), vals_bar, color=cols_bar, edgecolor="k", alpha=0.88, height=0.62)
+bars = axes[2].barh(range(len(names_bar)), vals_bar, color=cols_bar, edgecolor="k", alpha=0.80, height=0.62)
+for b_i, nm in zip(bars, names_bar):
+    if "Cross-Entropy" in nm:
+        b_i.set_alpha(1.0); b_i.set_edgecolor("#111111"); b_i.set_linewidth(2.2)
 axes[2].set_yticks(range(len(names_bar)))
 axes[2].set_yticklabels(names_bar, fontsize=8.3)
+for t_lbl, nm in zip(axes[2].get_yticklabels(), names_bar):
+    if "Cross-Entropy" in nm:
+        t_lbl.set_fontweight("bold")
 axes[2].invert_yaxis()
 axes[2].set_xlim(0, 112)
 axes[2].set_xlabel("Held-Out Test Accuracy (%)")
@@ -4509,10 +4531,12 @@ y_pos = np.arange(len(sub_recs))
 
 fig, axes = plt.subplots(1, 3, figsize=(17.8, 5.4))
 
-b0 = axes[0].barh(y_pos, [r["ms"] for r in sub_recs], color=[r["col"] for r in sub_recs], edgecolor="k", alpha=0.88, height=0.66)
+b0 = axes[0].barh(y_pos, [r["ms"] for r in sub_recs], color=[r["col"] for r in sub_recs], edgecolor="k", alpha=0.80, height=0.66)
+b0[0].set_alpha(1.0); b0[0].set_edgecolor("#111111"); b0[0].set_linewidth(2.2)
 axes[0].set_xscale("log")
 axes[0].set_yticks(y_pos)
 axes[0].set_yticklabels([r["label"] for r in sub_recs], fontsize=8.2)
+axes[0].get_yticklabels()[0].set_fontweight("bold")
 axes[0].invert_yaxis()
 axes[0].set_xlabel("Step Latency (ms / SGD step, log scale)")
 axes[0].set_title("Compute Latency: Previous vs. New Symmetric Losses")
@@ -4521,7 +4545,8 @@ axes[0].grid(axis="x", alpha=0.3, which="both")
 for b, r in zip(b0, sub_recs):
     axes[0].text(r["ms"] * 1.12, b.get_y() + b.get_height() / 2, f"{r['ms']:.2f} ms", va="center", fontsize=7.8, fontweight="bold")
 
-b1 = axes[1].barh(y_pos, [r["mb"] for r in sub_recs], color=[r["col"] for r in sub_recs], edgecolor="k", alpha=0.88, height=0.66)
+b1 = axes[1].barh(y_pos, [r["mb"] for r in sub_recs], color=[r["col"] for r in sub_recs], edgecolor="k", alpha=0.80, height=0.66)
+b1[0].set_alpha(1.0); b1[0].set_edgecolor("#111111"); b1[0].set_linewidth(2.2)
 axes[1].set_xscale("log")
 axes[1].set_yticks(y_pos)
 axes[1].set_yticklabels([""] * len(sub_recs))
@@ -4534,8 +4559,9 @@ for b, r in zip(b1, sub_recs):
     axes[1].text(r["mb"] * 1.12, b.get_y() + b.get_height() / 2, f"{r['mb']:.2f} MB", va="center", fontsize=7.8, fontweight="bold")
 
 for r in records_16:
-    sz = 230 if r["fam"] == "Baseline" else (130 if r["fam"] == "New Symm" else 85)
-    axes[2].scatter(r["ms"], r["mb"], s=sz, c=r["col"], marker=r["mk"], edgecolors="k", lw=1.2, alpha=0.90)
+    is_ce = r["fam"] == "Baseline"
+    sz = 260 if is_ce else (120 if r["fam"] == "New Symm" else 85)
+    axes[2].scatter(r["ms"], r["mb"], s=sz, c=r["col"], marker=r["mk"], edgecolors="k", lw=(2.0 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4))
 
 for idx_ann in [0, 1, 3, 5, 10, 11, 13, 14, 15]:
     r = records_16[idx_ann]
@@ -4885,8 +4911,9 @@ for i, c_cnt in enumerate(classes_sweep):
 fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.2))
 
 for name, d in dim_methods.items():
-    axes[0, 0].plot(dims_sweep, d["ms"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=2.1, label=name)
-    axes[0, 1].plot(dims_sweep, d["mb"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=2.1, label=name)
+    is_ce = "Cross-Entropy" in name
+    axes[0, 0].plot(dims_sweep, d["ms"], marker=d["mk"], ms=(7.5 if is_ce else 5.0), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=(3.5 if is_ce else 1.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
+    axes[0, 1].plot(dims_sweep, d["mb"], marker=d["mk"], ms=(7.5 if is_ce else 5.0), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=(3.5 if is_ce else 1.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
 
 for col_i, (ylbl, ttl) in enumerate([
     ("Step Latency (ms / SGD step)", r"Exp 5.1a: Compute Time vs. Input Dimension $d_0$"),
@@ -4903,8 +4930,9 @@ for col_i, (ylbl, ttl) in enumerate([
 axes[0, 0].legend(fontsize=7.8, loc="upper left")
 
 for name, d in cls_methods.items():
-    axes[1, 0].plot(classes_sweep, d["ms"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=2.1, label=name)
-    axes[1, 1].plot(classes_sweep, d["mb"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=2.1, label=name)
+    is_ce = "Cross-Entropy" in name
+    axes[1, 0].plot(classes_sweep, d["ms"], marker=d["mk"], ms=(7.5 if is_ce else 5.0), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=(3.5 if is_ce else 1.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
+    axes[1, 1].plot(classes_sweep, d["mb"], marker=d["mk"], ms=(7.5 if is_ce else 5.0), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=(3.5 if is_ce else 1.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
 
 for col_i, (ylbl, ttl) in enumerate([
     ("Step Latency (ms / SGD step)", r"Exp 5.2a: Compute Time vs. Number of Classes $C$"),
@@ -4963,7 +4991,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -5243,10 +5271,10 @@ axes[0].set_title("Prototype Separation vs. Class Count $C$")
 axes[0].grid(alpha=0.3)
 axes[0].legend(fontsize=8.0)
 
-axes[1].plot(c_grid, dl_onehot, "^:", color="#1f77b4", lw=2.0, label=r"One-Hot Fibered ($d_L = 2C$)")
-axes[1].plot(c_grid, dl_ce, "*--", color="#111111", lw=2.0, label=r"Cross-Entropy Logits ($d_L = C$)")
-axes[1].plot(c_grid, dl_logfib, "s-", color="#2ca02c", lw=2.3, label=r"Log-Fibered DeWitt ($d_L = 2\lceil\log_2 C\rceil$)")
-axes[1].plot(c_grid, dl_const, "D-.", color="#ff7f0e", lw=2.0, label=r"Barrier & Coupled Subspace ($d_L = 2$)")
+axes[1].plot(c_grid, dl_onehot, "^:", color="#1f77b4", lw=1.9, alpha=0.80, label=r"One-Hot Fibered ($d_L = 2C$)")
+axes[1].plot(c_grid, dl_ce, "*--", color="#111111", lw=3.4, ms=7.5, alpha=1.0, zorder=12, label=r"Cross-Entropy Logits ($d_L = C$)")
+axes[1].plot(c_grid, dl_logfib, "s-", color="#2ca02c", lw=2.0, alpha=0.80, label=r"Log-Fibered DeWitt ($d_L = 2\lceil\log_2 C\rceil$)")
+axes[1].plot(c_grid, dl_const, "D-.", color="#ff7f0e", lw=1.9, alpha=0.80, label=r"Barrier & Coupled Subspace ($d_L = 2$)")
 axes[1].set_xscale("log", base=2)
 axes[1].set_yscale("log", base=2)
 axes[1].set_xticks(c_grid)
@@ -5418,9 +5446,11 @@ for col_i, (t_idx, ttl) in enumerate([
 ]):
     ax = axes[1, col_i]
     accs = [results_s2[m][t_idx] for m in method_names_s2]
-    bars = ax.bar(np.arange(len(method_names_s2)), accs, color=bar_colors, width=0.62, edgecolor="k", lw=0.6)
+    bars = ax.bar(np.arange(len(method_names_s2)), accs, color=bar_colors, width=0.62, edgecolor="k", lw=0.6, alpha=0.80)
+    bars[0].set_alpha(1.0); bars[0].set_edgecolor("#111111"); bars[0].set_linewidth(2.2)
     ax.set_xticks(np.arange(len(method_names_s2)))
     ax.set_xticklabels(short_lbls, fontsize=8.5)
+    ax.get_xticklabels()[0].set_fontweight("bold")
     ax.set_ylim(0, 112)
     ax.set_ylabel("Test Accuracy (%)")
     ax.set_title(ttl)
@@ -5571,9 +5601,10 @@ for i, d0 in enumerate(dims_s3):
 
 fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.8))
 for name, d in s3_methods.items():
-    lw = 2.3 if name.startswith("Nb09") else 1.8
-    axes[0].plot(dims_s3, d["ms"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=lw, label=name)
-    axes[1].plot(dims_s3, d["mb"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=lw, label=name)
+    is_ce = "Cross-Entropy" in name
+    lw = 3.5 if is_ce else (2.0 if name.startswith("Nb09") else 1.6)
+    axes[0].plot(dims_s3, d["ms"], marker=d["mk"], ms=(7.5 if is_ce else 4.8), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=lw, alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
+    axes[1].plot(dims_s3, d["mb"], marker=d["mk"], ms=(7.5 if is_ce else 4.8), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=lw, alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
 
 for col_i, (ylbl, ttl) in enumerate([
     ("Step Latency (ms / SGD step)", r"Compute Time vs. Ambient Input Dimension $d_0$"),
@@ -5708,9 +5739,10 @@ for i, c_cnt in enumerate(cls_s4):
 
 fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.8))
 for name, d in s4_methods.items():
-    lw = 2.3 if name.startswith("Nb09") else 1.8
-    axes[0].plot(cls_s4, d["ms"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=lw, label=name)
-    axes[1].plot(cls_s4, d["mb"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=lw, label=name)
+    is_ce = "Cross-Entropy" in name
+    lw = 3.5 if is_ce else (2.0 if name.startswith("Nb09") else 1.6)
+    axes[0].plot(cls_s4, d["ms"], marker=d["mk"], ms=(7.5 if is_ce else 4.8), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=lw, alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
+    axes[1].plot(cls_s4, d["mb"], marker=d["mk"], ms=(7.5 if is_ce else 4.8), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=lw, alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
 
 for col_i, (ylbl, ttl) in enumerate([
     ("Step Latency (ms / SGD step)", r"Compute Time vs. Number of Classes $C$"),
@@ -5817,8 +5849,9 @@ for i, dc in enumerate(joint_grid):
 
 fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.8))
 for name, d in s5_methods.items():
-    axes[0].plot(joint_grid, d["ms"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=2.3, label=name)
-    axes[1].plot(joint_grid, d["mb"], marker=d["mk"], color=d["col"], ls=d["ls"], lw=2.3, label=name)
+    is_ce = "Cross-Entropy" in name
+    axes[0].plot(joint_grid, d["ms"], marker=d["mk"], ms=(7.5 if is_ce else 5.0), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=(3.5 if is_ce else 2.0), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
+    axes[1].plot(joint_grid, d["mb"], marker=d["mk"], ms=(7.5 if is_ce else 5.0), color=d["col"], ls=("--" if is_ce else d["ls"]), lw=(3.5 if is_ce else 2.0), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=name)
 
 for col_i, (ylbl, ttl) in enumerate([
     ("Step Latency (ms / SGD step)", r"Joint Diagonal Latency ($d_0 = C = 4 \to 4096$)"),
@@ -5874,7 +5907,7 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -6107,9 +6140,10 @@ for key, label, crit_str, _, _ in method_meta:
 
 fig, axes = plt.subplots(1, 2, figsize=(14.5, 4.4))
 for key, label, _, col, _ in method_meta:
-    ls = "--" if key == "ce" else "-"
-    axes[0].plot(range(1, n_epochs + 1), histories[key]["loss"], color=col, ls=ls, lw=2.0, label=label)
-    axes[1].plot(histories[key]["ep"], histories[key]["acc"], marker="o", color=col, ls=ls, lw=2.0, ms=3.5, label=f"{label} ({test_accs[key]:.1f}%)")
+    is_ce = key == "ce"
+    ls = "--" if is_ce else "-"
+    axes[0].plot(range(1, n_epochs + 1), histories[key]["loss"], color=col, ls=ls, lw=(3.5 if is_ce else 1.8), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=label)
+    axes[1].plot(histories[key]["ep"], histories[key]["acc"], marker="o", color=col, ls=ls, lw=(3.5 if is_ce else 1.8), ms=(5.2 if is_ce else 3.5), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=f"{label} ({test_accs[key]:.1f}%)")
 
 axes[0].set_yscale("log")
 axes[0].set_xlabel("Training Epoch")
@@ -6309,9 +6343,10 @@ for key, label, _, col, _ in method_meta:
 
     print(f"{label:<34} | {evals[0]:11.3f} | {eff_rank:8.2f} | {vol_gaps[-1]:+10.3f} | {log_conds[-1]:15.3f}")
 
-    axes[0].plot(range(1, len(evals) + 1), evals, color=col, ls=ls, lw=2.0, label=short_titles[key])
-    axes[1].plot(layers_list, vol_gaps, marker="o", color=col, ls=ls, lw=2.0, label=short_titles[key])
-    axes[2].plot(layers_list, log_conds, marker="s", color=col, ls=ls, lw=2.0, label=short_titles[key])
+    is_ce = key == "ce"
+    axes[0].plot(range(1, len(evals) + 1), evals, color=col, ls=ls, lw=(3.5 if is_ce else 1.8), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=short_titles[key])
+    axes[1].plot(layers_list, vol_gaps, marker="o", ms=(5.8 if is_ce else 4.2), color=col, ls=ls, lw=(3.5 if is_ce else 1.8), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=short_titles[key])
+    axes[2].plot(layers_list, log_conds, marker="s", ms=(5.8 if is_ce else 4.2), color=col, ls=ls, lw=(3.5 if is_ce else 1.8), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=short_titles[key])
 
 axes[0].set_xscale("log")
 axes[0].set_yscale("log")
@@ -6419,9 +6454,9 @@ ad_mb = [next(r["mb"] for r in bench_rows if r["key"] == k and not r["use_fd"]) 
 
 x_pos = np.arange(len(geom_keys))
 w = 0.36
-axes[0].bar(x_pos - w / 2, fd_ms, width=w, color="#2ca02c", edgecolor="k", alpha=0.88, label="USE_FD=True (1st-Order 3N FD)")
-axes[0].bar(x_pos + w / 2, ad_ms, width=w, color="#d62728", edgecolor="k", alpha=0.82, label="USE_FD=False (Exact 2nd-Order AD)")
-axes[0].axhline(ms_ce, color="#1f77b4", ls="--", lw=2.0, label=f"Cross-Entropy Baseline ({ms_ce:.2f} ms)")
+axes[0].bar(x_pos - w / 2, fd_ms, width=w, color="#2ca02c", edgecolor="k", alpha=0.80, label="USE_FD=True (1st-Order 3N FD)")
+axes[0].bar(x_pos + w / 2, ad_ms, width=w, color="#d62728", edgecolor="k", alpha=0.80, label="USE_FD=False (Exact 2nd-Order AD)")
+axes[0].axhline(ms_ce, color="#1f77b4", ls="--", lw=3.2, alpha=1.0, zorder=10, label=f"Cross-Entropy Baseline ({ms_ce:.2f} ms)")
 axes[0].set_xticks(x_pos)
 axes[0].set_xticklabels(geom_labels, rotation=18, ha="right", fontsize=8.5)
 axes[0].set_ylabel("Step Latency (ms / step)")
@@ -6429,9 +6464,9 @@ axes[0].set_title("Compute Cost: 1st-Order FD vs. Exact 2D-Slice AD")
 axes[0].legend(fontsize=7.8)
 axes[0].grid(axis="y", alpha=0.3)
 
-axes[1].bar(x_pos - w / 2, fd_mb, width=w, color="#2ca02c", edgecolor="k", alpha=0.88, label="USE_FD=True (1st-Order 3N FD)")
-axes[1].bar(x_pos + w / 2, ad_mb, width=w, color="#d62728", edgecolor="k", alpha=0.82, label="USE_FD=False (Exact 2nd-Order AD)")
-axes[1].axhline(mb_ce, color="#1f77b4", ls="--", lw=2.0, label=f"Cross-Entropy Baseline ({mb_ce:.2f} MB)")
+axes[1].bar(x_pos - w / 2, fd_mb, width=w, color="#2ca02c", edgecolor="k", alpha=0.80, label="USE_FD=True (1st-Order 3N FD)")
+axes[1].bar(x_pos + w / 2, ad_mb, width=w, color="#d62728", edgecolor="k", alpha=0.80, label="USE_FD=False (Exact 2nd-Order AD)")
+axes[1].axhline(mb_ce, color="#1f77b4", ls="--", lw=3.2, alpha=1.0, zorder=10, label=f"Cross-Entropy Baseline ({mb_ce:.2f} MB)")
 axes[1].set_xticks(x_pos)
 axes[1].set_xticklabels(geom_labels, rotation=18, ha="right", fontsize=8.5)
 axes[1].set_ylabel("Tensor Allocation (MB / step)")
@@ -6440,10 +6475,11 @@ axes[1].legend(fontsize=7.8)
 axes[1].grid(axis="y", alpha=0.3)
 
 for r in bench_rows:
-    mk = "s" if r["key"] == "ce" else ("o" if r["use_fd"] else "^")
-    sz = max(np.sqrt(r["mb"]) * 55.0, 85.0)
-    lbl = f"{r['name']} ({'FD' if r['use_fd'] else 'AD'})" if r["key"] != "ce" else "Cross-Entropy"
-    axes[2].scatter(r["ms"], r["mb"], s=sz, color=r["color"], marker=mk, edgecolors="k", lw=1.2, alpha=0.88, label=lbl)
+    is_ce = r["key"] == "ce"
+    mk = "D" if is_ce else ("o" if r["use_fd"] else "^")
+    sz = max(np.sqrt(r["mb"]) * 55.0, 155.0 if is_ce else 85.0)
+    lbl = f"{r['name']} ({'FD' if r['use_fd'] else 'AD'})" if not is_ce else "Cross-Entropy"
+    axes[2].scatter(r["ms"], r["mb"], s=sz, color=r["color"], marker=mk, edgecolors="k", lw=(2.2 if is_ce else 1.0), alpha=(1.0 if is_ce else 0.80), zorder=(10 if is_ce else 4), label=lbl)
 axes[2].set_xscale("log")
 axes[2].set_yscale("log")
 axes[2].set_xlabel("Latency (ms / step, log scale)")
@@ -6692,8 +6728,9 @@ for name_hd in ["Cross-Entropy", "Volume-Element", "Metric Anisotropy", "Bures-W
 
 fig, axes = plt.subplots(1, 2, figsize=(14.8, 4.6))
 for s_name, col, ls, mk in scale_keys:
-    axes[0].plot(d0_grid, scale_ms[s_name], color=col, ls=ls, marker=mk, lw=2.0, label=s_name)
-    axes[1].plot(d0_grid, scale_mb[s_name], color=col, ls=ls, marker=mk, lw=2.0, label=s_name)
+    is_ce = s_name.startswith("CE")
+    axes[0].plot(d0_grid, scale_ms[s_name], color=col, ls=ls, marker=mk, ms=(6.5 if is_ce else 4.8), lw=(3.5 if is_ce else 1.8), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=s_name)
+    axes[1].plot(d0_grid, scale_mb[s_name], color=col, ls=ls, marker=mk, ms=(6.5 if is_ce else 4.8), lw=(3.5 if is_ce else 1.8), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=s_name)
 
 for ax, ylbl, ttl in [
     (axes[0], "Step Latency (ms / step)", r"O(1) Input-Dimension Latency Scaling ($d_0 = 2 \to 64$)"),
@@ -6758,7 +6795,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -7174,11 +7211,15 @@ for key, _, _, _, _, _ in METHOD_SPECS:
 
 fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.4), gridspec_kw={"width_ratios": [1.0, 1.05, 1.35]})
 for key, _, fam, _, col, _ in METHOD_SPECS:
-    ls = "--" if key == "ce" else (":" if fam == "1D Scalar" else "-")
-    mk = "s" if fam == "1D Scalar" else "o"
-    axes[0].plot(range(1, EPOCHS + 1), histories[key]["loss"], color=col, ls=ls, lw=1.9, label=SHORT_NAMES[key])
+    is_ce = key == "ce"
+    ls = "--" if is_ce else (":" if fam == "1D Scalar" else "-")
+    mk = "^" if is_ce else ("s" if fam == "1D Scalar" else "o")
+    lw_11 = 3.6 if is_ce else 1.8
+    alp_11 = 1.0 if is_ce else 0.80
+    zo_11 = 12 if is_ce else 4
+    axes[0].plot(range(1, EPOCHS + 1), histories[key]["loss"], color=col, ls=ls, lw=lw_11, alpha=alp_11, zorder=zo_11, label=SHORT_NAMES[key])
     axes[1].plot(
-        histories[key]["ep"], histories[key]["top1"], marker=mk, color=col, ls=ls, lw=1.9, ms=3.8,
+        histories[key]["ep"], histories[key]["top1"], marker=mk, color=col, ls=ls, lw=lw_11, ms=(5.8 if is_ce else 3.8), alpha=alp_11, zorder=zo_11,
         label=f"{SHORT_NAMES[key]} ({summary_rows[key]['test_top1']:.1f}%)",
     )
 
@@ -7203,9 +7244,11 @@ bw_bar = 0.27
 t1_vals = [summary_rows[k[0]]["test_top1"] for k in METHOD_SPECS]
 t5_vals = [summary_rows[k[0]]["test_top5"] for k in METHOD_SPECS]
 sc_vals = [summary_rows[k[0]]["test_coarse"] for k in METHOD_SPECS]
-axes[2].bar(x_idx - bw_bar, t1_vals, width=bw_bar, color="#1f77b4", edgecolor="k", lw=0.6, alpha=0.9, label="Top-1 (100-way)")
-axes[2].bar(x_idx, sc_vals, width=bw_bar, color="#ff7f0e", edgecolor="k", lw=0.6, alpha=0.88, label="Superclass (20-way)")
-axes[2].bar(x_idx + bw_bar, t5_vals, width=bw_bar, color="#2ca02c", edgecolor="k", lw=0.6, alpha=0.85, label="Top-5 (100-way)")
+b_t1 = axes[2].bar(x_idx - bw_bar, t1_vals, width=bw_bar, color="#1f77b4", edgecolor="k", lw=0.6, alpha=0.80, label="Top-1 (100-way)")
+b_sc = axes[2].bar(x_idx, sc_vals, width=bw_bar, color="#ff7f0e", edgecolor="k", lw=0.6, alpha=0.80, label="Superclass (20-way)")
+b_t5 = axes[2].bar(x_idx + bw_bar, t5_vals, width=bw_bar, color="#2ca02c", edgecolor="k", lw=0.6, alpha=0.80, label="Top-5 (100-way)")
+for b_ce in (b_t1[0], b_sc[0], b_t5[0]):
+    b_ce.set_alpha(1.0); b_ce.set_edgecolor("#111111"); b_ce.set_linewidth(2.0)
 axes[2].axvline(0.5, color="gray", ls="--", lw=1.0, alpha=0.65)
 axes[2].axvline(4.5, color="gray", ls="--", lw=1.0, alpha=0.65)
 axes[2].set_ylim(0.0, max(t5_vals) * 1.16)
@@ -7348,24 +7391,28 @@ for row_i, (b_dict, phase_lbl, ce_ms_ref, ce_mb_ref) in enumerate([
     ad_mb_arr = [np.nan if k == "ce" else b_dict["ad"][k][1] for k in all_keys]
 
     ax_t = axes[row_i, 0]
-    ax_t.bar(x_pos - w / 2, fd_ms_arr, width=w, color=fd_bar_colors, edgecolor="k", lw=0.6, alpha=0.88)
+    b_fd_t = ax_t.bar(x_pos - w / 2, fd_ms_arr, width=w, color=fd_bar_colors, edgecolor="k", lw=0.6, alpha=0.80)
+    b_fd_t[0].set_alpha(1.0); b_fd_t[0].set_edgecolor("#111111"); b_fd_t[0].set_linewidth(2.0)
     ax_t.bar(x_pos[1:] + w / 2, ad_ms_arr[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
-    ax_t.axhline(ce_ms_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_t.axhline(ce_ms_ref, color="#1f77b4", ls="--", lw=3.0, alpha=1.0, zorder=10)
     ax_t.set_yscale("log")
     ax_t.set_xticks(x_pos)
     ax_t.set_xticklabels([SHORT_NAMES[k] for k in all_keys], rotation=28, ha="right", fontsize=8.2)
+    ax_t.get_xticklabels()[0].set_fontweight("bold")
     ax_t.set_ylabel(f"Latency (ms / {PROF_BS_FD} imgs, log)")
     ax_t.set_title(f"{phase_lbl} — Compute Time")
     ax_t.legend(handles=bar_legend_handles, fontsize=7.3, ncol=2, loc="upper right", framealpha=0.92)
     ax_t.grid(axis="y", alpha=0.3, which="both")
 
     ax_m = axes[row_i, 1]
-    ax_m.bar(x_pos - w / 2, fd_mb_arr, width=w, color=fd_bar_colors, edgecolor="k", lw=0.6, alpha=0.88)
+    b_fd_m = ax_m.bar(x_pos - w / 2, fd_mb_arr, width=w, color=fd_bar_colors, edgecolor="k", lw=0.6, alpha=0.80)
+    b_fd_m[0].set_alpha(1.0); b_fd_m[0].set_edgecolor("#111111"); b_fd_m[0].set_linewidth(2.0)
     ax_m.bar(x_pos[1:] + w / 2, ad_mb_arr[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
-    ax_m.axhline(ce_mb_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_m.axhline(ce_mb_ref, color="#1f77b4", ls="--", lw=3.0, alpha=1.0, zorder=10)
     ax_m.set_yscale("log")
     ax_m.set_xticks(x_pos)
     ax_m.set_xticklabels([SHORT_NAMES[k] for k in all_keys], rotation=28, ha="right", fontsize=8.2)
+    ax_m.get_xticklabels()[0].set_fontweight("bold")
     ax_m.set_ylabel(f"Memory (MB / {PROF_BS_FD} imgs, log)")
     ax_m.set_title(f"{phase_lbl} — Memory Allocation")
     ax_m.legend(handles=bar_legend_handles, fontsize=7.3, ncol=2, loc="upper right", framealpha=0.92)
@@ -7425,11 +7472,12 @@ for key, _, fam, _, col, _ in METHOD_SPECS:
     r = summary_rows[key]
     tr_ms, tr_mb, _ = bench_train["fd"][key]
     in_ms, in_mb, in_ips = bench_infer["fd"][key]
-    mk = "^" if key == "ce" else ("s" if fam == "1D Scalar" else "o")
+    is_ce = key == "ce"
+    mk = "^" if is_ce else ("s" if fam == "1D Scalar" else "o")
 
     axes[0].scatter(
-        tr_ms, r["test_top1"], s=max(tr_mb * 0.13, 55.0), marker=mk,
-        color=col, edgecolors="k", lw=1.0, alpha=0.88,
+        tr_ms, r["test_top1"], s=(max(tr_mb * 0.16, 170.0) if is_ce else max(tr_mb * 0.13, 55.0)), marker=mk,
+        color=col, edgecolors="k", lw=(2.2 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4),
         label=f"{SHORT_NAMES[key]} ({tr_mb:.0f} MB)",
     )
     axes[0].annotate(
@@ -7440,8 +7488,8 @@ for key, _, fam, _, col, _ in METHOD_SPECS:
     )
 
     axes[1].scatter(
-        in_ips, r["test_top1"], s=max(in_mb * 0.28, 55.0), marker=mk,
-        color=col, edgecolors="k", lw=1.0, alpha=0.88,
+        in_ips, r["test_top1"], s=(max(in_mb * 0.34, 170.0) if is_ce else max(in_mb * 0.28, 55.0)), marker=mk,
+        color=col, edgecolors="k", lw=(2.2 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4),
         label=f"{SHORT_NAMES[key]} ({in_mb:.0f} MB)",
     )
     axes[1].annotate(
@@ -7610,7 +7658,7 @@ plt.show()
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "11 - geometric cifar.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "11 - geometric cifar.ipynb", cells)
 
 
 def build_notebook_12() -> None:
@@ -7656,7 +7704,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -7963,11 +8011,13 @@ fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.4), gridspec_kw={"width_ratios":
 
 # Panel 0: Test Top-1 Learning Curves
 for key, _, sname, _, _, col in ABLATION_SPECS:
-    ls = "--" if key == "ce" else "-"
-    lw = 2.4 if key == "ce" else 2.0
-    mk = "^" if key == "ce" else "o"
+    is_ce = key == "ce"
+    ls = "--" if is_ce else "-"
+    lw = 3.6 if is_ce else 1.8
+    mk = "^" if is_ce else "o"
     axes[0].plot(
-        histories[key]["ep"], histories[key]["top1"], marker=mk, color=col, ls=ls, lw=lw, ms=4.2,
+        histories[key]["ep"], histories[key]["top1"], marker=mk, color=col, ls=ls, lw=lw, ms=(6.0 if is_ce else 4.0),
+        alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4),
         label=f"{sname} ({summary[key]['test_top1']:.1f}%)",
     )
 max_t1 = max(summary[k[0]]["test_top1"] for k in ABLATION_SPECS)
@@ -7983,12 +8033,12 @@ bw_t1 = [summary[f"bw_{d}"]["test_top1"] for d in DL_VALUES]
 bw_t5 = [summary[f"bw_{d}"]["test_top5"] for d in DL_VALUES]
 bw_sc = [summary[f"bw_{d}"]["test_coarse"] for d in DL_VALUES]
 
-axes[1].plot(DL_VALUES, bw_t1, marker="o", color="#1f77b4", lw=2.3, ms=6.5, label="BW Top-1 (100-way)")
-axes[1].plot(DL_VALUES, bw_sc, marker="s", color="#ff7f0e", lw=2.3, ms=6.0, label="BW Superclass (20-way)")
-axes[1].plot(DL_VALUES, bw_t5, marker="D", color="#2ca02c", lw=2.3, ms=6.0, label="BW Top-5 (100-way)")
-axes[1].axhline(ce_t1, color="#1f77b4", ls="--", lw=1.4, alpha=0.85, label=f"CE Top-1 ({ce_t1:.1f}%)")
-axes[1].axhline(ce_c, color="#ff7f0e", ls="--", lw=1.4, alpha=0.85, label=f"CE 20-Sup ({ce_c:.1f}%)")
-axes[1].axhline(ce_t5, color="#2ca02c", ls="--", lw=1.4, alpha=0.85, label=f"CE Top-5 ({ce_t5:.1f}%)")
+axes[1].plot(DL_VALUES, bw_t1, marker="o", color="#1f77b4", lw=2.0, ms=6.0, alpha=0.80, label="BW Top-1 (100-way)")
+axes[1].plot(DL_VALUES, bw_sc, marker="s", color="#ff7f0e", lw=2.0, ms=5.6, alpha=0.80, label="BW Superclass (20-way)")
+axes[1].plot(DL_VALUES, bw_t5, marker="D", color="#2ca02c", lw=2.0, ms=5.6, alpha=0.80, label="BW Top-5 (100-way)")
+axes[1].axhline(ce_t1, color="#1f77b4", ls="--", lw=3.0, alpha=1.0, zorder=10, label=f"CE Top-1 ({ce_t1:.1f}%)")
+axes[1].axhline(ce_c, color="#ff7f0e", ls="--", lw=3.0, alpha=1.0, zorder=10, label=f"CE 20-Sup ({ce_c:.1f}%)")
+axes[1].axhline(ce_t5, color="#2ca02c", ls="--", lw=3.0, alpha=1.0, zorder=10, label=f"CE Top-5 ({ce_t5:.1f}%)")
 axes[1].axvline(66.0, color="#d62728", ls=":", lw=1.6, label="99-Simplex Threshold ($d_L=66$)")
 axes[1].set_xticks(DL_VALUES)
 axes[1].set_xlabel("Bures–Wasserstein Output Width $d_L$ ($K = d_L / 2$ Fibers)")
@@ -8002,8 +8052,10 @@ x_idx = np.arange(len(ABLATION_SPECS))
 bw_w = 0.36
 tr_vals = [summary[k[0]]["train_top1"] for k in ABLATION_SPECS]
 te_vals = [summary[k[0]]["test_top1"] for k in ABLATION_SPECS]
-axes[2].bar(x_idx - bw_w / 2, tr_vals, width=bw_w, color="#aec7e8", edgecolor="k", lw=0.6, label="Train Top-1 (%)")
-axes[2].bar(x_idx + bw_w / 2, te_vals, width=bw_w, color="#1f77b4", edgecolor="k", lw=0.6, label="Test Top-1 (%)")
+b_tr = axes[2].bar(x_idx - bw_w / 2, tr_vals, width=bw_w, color="#aec7e8", edgecolor="k", lw=0.6, alpha=0.80, label="Train Top-1 (%)")
+b_te = axes[2].bar(x_idx + bw_w / 2, te_vals, width=bw_w, color="#1f77b4", edgecolor="k", lw=0.6, alpha=0.80, label="Test Top-1 (%)")
+b_tr[0].set_alpha(1.0); b_tr[0].set_edgecolor("#111111"); b_tr[0].set_linewidth(2.0)
+b_te[0].set_alpha(1.0); b_te[0].set_edgecolor("#111111"); b_te[0].set_linewidth(2.0)
 axes[2].axvline(0.5, color="gray", ls="--", lw=1.1, alpha=0.7)
 for xi, trv, tev in zip(x_idx, tr_vals, te_vals):
     axes[2].text(xi + bw_w / 2, tev + 0.8, f"{tev:.1f}%", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
@@ -8133,24 +8185,28 @@ for row_i, (b_dict, phase_lbl, ce_ms_ref, ce_mb_ref) in enumerate([
     ad_mb_a = [np.nan if k == "ce" else b_dict["ad"][k][1] for k in all_keys]
 
     ax_t = axes[row_i, 0]
-    ax_t.bar(x_pos - w / 2, fd_ms_a, width=w, color=fd_cols, edgecolor="k", lw=0.6, alpha=0.88)
+    b_ft = ax_t.bar(x_pos - w / 2, fd_ms_a, width=w, color=fd_cols, edgecolor="k", lw=0.6, alpha=0.80)
+    b_ft[0].set_alpha(1.0); b_ft[0].set_edgecolor("#111111"); b_ft[0].set_linewidth(2.0)
     ax_t.bar(x_pos[1:] + w / 2, ad_ms_a[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
-    ax_t.axhline(ce_ms_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_t.axhline(ce_ms_ref, color="#1f77b4", ls="--", lw=3.0, alpha=1.0, zorder=10)
     ax_t.set_yscale("log")
     ax_t.set_xticks(x_pos)
     ax_t.set_xticklabels([s[2] for s in ABLATION_SPECS], rotation=18, ha="right", fontsize=8.8)
+    ax_t.get_xticklabels()[0].set_fontweight("bold")
     ax_t.set_ylabel(f"Latency (ms / {PROF_BS_FD} imgs, log)")
     ax_t.set_title(f"{phase_lbl} — Compute Time vs. $d_L$")
     ax_t.legend(handles=legend_handles, fontsize=7.6, loc="upper left", framealpha=0.92)
     ax_t.grid(axis="y", alpha=0.3, which="both")
 
     ax_m = axes[row_i, 1]
-    ax_m.bar(x_pos - w / 2, fd_mb_a, width=w, color=fd_cols, edgecolor="k", lw=0.6, alpha=0.88)
+    b_fm = ax_m.bar(x_pos - w / 2, fd_mb_a, width=w, color=fd_cols, edgecolor="k", lw=0.6, alpha=0.80)
+    b_fm[0].set_alpha(1.0); b_fm[0].set_edgecolor("#111111"); b_fm[0].set_linewidth(2.0)
     ax_m.bar(x_pos[1:] + w / 2, ad_mb_a[1:], width=w, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80)
-    ax_m.axhline(ce_mb_ref, color="#1f77b4", ls="--", lw=1.4, alpha=0.85)
+    ax_m.axhline(ce_mb_ref, color="#1f77b4", ls="--", lw=3.0, alpha=1.0, zorder=10)
     ax_m.set_yscale("log")
     ax_m.set_xticks(x_pos)
     ax_m.set_xticklabels([s[2] for s in ABLATION_SPECS], rotation=18, ha="right", fontsize=8.8)
+    ax_m.get_xticklabels()[0].set_fontweight("bold")
     ax_m.set_ylabel(f"Memory (MB / {PROF_BS_FD} imgs, log)")
     ax_m.set_title(f"{phase_lbl} — Memory Allocation vs. $d_L$")
     ax_m.legend(handles=legend_handles, fontsize=7.6, loc="upper left", framealpha=0.92)
@@ -8210,12 +8266,13 @@ for key, _, sname, dL, _, col in ABLATION_SPECS:
     r = summary[key]
     tr_ms, tr_mb, _ = bench_tr["fd"][key]
     _, in_mb, in_ips = bench_in["fd"][key]
-    mk = "*" if key == "ce" else "o"
-    sz_tr = 280.0 if key == "ce" else max(tr_mb * 0.14, 70.0)
-    sz_in = 280.0 if key == "ce" else max(in_mb * 0.30, 70.0)
+    is_ce = key == "ce"
+    mk = "*" if is_ce else "o"
+    sz_tr = 310.0 if is_ce else max(tr_mb * 0.14, 70.0)
+    sz_in = 310.0 if is_ce else max(in_mb * 0.30, 70.0)
 
     axes[0].scatter(
-        tr_ms, r["test_top1"], s=sz_tr, marker=mk, color=col, edgecolors="k", lw=1.1, alpha=0.92, zorder=3,
+        tr_ms, r["test_top1"], s=sz_tr, marker=mk, color=col, edgecolors="k", lw=(2.2 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 3),
         label=f"{sname} ({tr_mb:.0f} MB)",
     )
     axes[0].annotate(
@@ -8224,7 +8281,7 @@ for key, _, sname, dL, _, col in ABLATION_SPECS:
     )
 
     axes[1].scatter(
-        in_ips, r["test_top1"], s=sz_in, marker=mk, color=col, edgecolors="k", lw=1.1, alpha=0.92, zorder=3,
+        in_ips, r["test_top1"], s=sz_in, marker=mk, color=col, edgecolors="k", lw=(2.2 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 3),
         label=f"{sname} ({in_mb:.0f} MB)",
     )
     axes[1].annotate(
@@ -8589,12 +8646,14 @@ fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.6), gridspec_kw={"width_ratios":
 curve_keys = ["ce", "bw_unreg", "reg_slice", "reg_bary", "reg_mixup", "reg_flat", "reg_combo3n", "reg_combo5n"]
 for key in curve_keys:
     r = reg_summary[key]
+    is_ce = key == "ce"
     ls = "--" if key in ("ce", "bw_unreg") else "-"
-    lw = 2.4 if key in ("ce", "bw_unreg", "reg_combo5n") else 1.8
-    mk = "^" if key == "ce" else ("s" if key == "bw_unreg" else "o")
+    lw = 3.6 if is_ce else (2.2 if key in ("bw_unreg", "reg_combo5n") else 1.8)
+    mk = "^" if is_ce else ("s" if key == "bw_unreg" else "o")
     axes[0].plot(
         reg_histories[key]["ep"], reg_histories[key]["top1"],
-        marker=mk, color=r["color"], ls=ls, lw=lw, ms=3.8,
+        marker=mk, color=r["color"], ls=ls, lw=lw, ms=(6.0 if is_ce else 3.8),
+        alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4),
         label=f"{r['short']} ({r['test_top1']:.1f}%)",
     )
 axes[0].set_ylim(0.0, max(reg_summary[k]["test_top1"] for k in ALL_REG_KEYS) + 9.5)
@@ -8640,9 +8699,10 @@ gap_offsets = {
 arr_kw = dict(arrowstyle="-", color="#666666", lw=0.75, alpha=0.8)
 for key in ALL_REG_KEYS:
     r = reg_summary[key]
-    mk = "*" if key == "ce" else ("s" if key == "bw_unreg" else ("D" if "combo" in key else "o"))
-    sz = 230.0 if key == "ce" else (130.0 if key in ("bw_unreg", "reg_combo5n", "reg_flat") else 90.0)
-    axes[2].scatter(r["gen_gap"], r["test_top1"], s=sz, marker=mk, color=r["color"], edgecolors="k", lw=1.0, alpha=0.92, zorder=3)
+    is_ce = key == "ce"
+    mk = "*" if is_ce else ("s" if key == "bw_unreg" else ("D" if "combo" in key else "o"))
+    sz = 270.0 if is_ce else (130.0 if key in ("bw_unreg", "reg_combo5n", "reg_flat") else 90.0)
+    axes[2].scatter(r["gen_gap"], r["test_top1"], s=sz, marker=mk, color=r["color"], edgecolors="k", lw=(2.2 if is_ce else 0.9), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4))
     axes[2].annotate(
         f"{r['short']} ({r['test_top1']:.1f}%)",
         (r["gen_gap"], r["test_top1"]),
@@ -8766,14 +8826,24 @@ xp = np.arange(len(p_keys))
 w0 = 0.36
 tr_ms_p = [prof_reg_res[k][2] for k in p_keys]
 in_ms_p = [prof_reg_res[k][4] for k in p_keys]
-axes[0].bar(xp - w0 / 2, tr_ms_p, width=w0, color="#d62728", edgecolor="k", lw=0.6, alpha=0.85, label="Training Latency (ms)")
-axes[0].bar(xp + w0 / 2, in_ms_p, width=w0, color="#2ca02c", edgecolor="k", lw=0.6, alpha=0.85, label="Inference Latency (ms, 3N!)")
+bars_tr_p = axes[0].bar(xp - w0 / 2, tr_ms_p, width=w0, color="#d62728", edgecolor="k", lw=0.6, alpha=0.80, label="Training Latency (ms)")
+bars_in_p = axes[0].bar(xp + w0 / 2, in_ms_p, width=w0, color="#2ca02c", edgecolor="k", lw=0.6, alpha=0.80, label="Inference Latency (ms, 3N!)")
+for _bset in (bars_tr_p, bars_in_p):
+    for _bi, (_bar, _k) in enumerate(zip(_bset, p_keys)):
+        if _k == "ce":
+            _bar.set_alpha(1.0)
+            _bar.set_edgecolor("#111111")
+            _bar.set_linewidth(2.0)
+            _bar.set_zorder(6)
 for xi, trv, inv in zip(xp, tr_ms_p, in_ms_p):
     axes[0].text(xi - w0 / 2, trv + 2.5, f"{trv:.0f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
     axes[0].text(xi + w0 / 2, inv + 2.5, f"{inv:.0f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
 axes[0].set_ylim(0, max(tr_ms_p) * 1.18)
 axes[0].set_xticks(xp)
 axes[0].set_xticklabels([prof_reg_res[k][0] for k in p_keys], rotation=15, ha="right", fontsize=8.4)
+for _tl, _k in zip(axes[0].get_xticklabels(), p_keys):
+    if _k == "ce":
+        _tl.set_fontweight("bold")
 axes[0].set_ylabel(f"Latency (ms / {PROF_BS_FD} imgs)")
 axes[0].set_title("5N Training Overhead vs. Zero-Overhead 3N Inference")
 axes[0].legend(fontsize=7.8, loc="upper left")
@@ -8783,7 +8853,7 @@ axes[0].grid(axis="y", alpha=0.3)
 xb_all = np.arange(len(bw_all_keys))
 fl_vals = [test_flatness_vals[k] for k in bw_all_keys]
 fl_cols = [reg_summary[k]["color"] for k in bw_all_keys]
-axes[1].bar(xb_all, fl_vals, color=fl_cols, edgecolor="k", lw=0.6, alpha=0.88)
+axes[1].bar(xb_all, fl_vals, color=fl_cols, edgecolor="k", lw=0.6, alpha=0.80)
 axes[1].set_yscale("log")
 axes[1].set_xticks(xb_all)
 axes[1].set_xticklabels([reg_summary[k]["short"] for k in bw_all_keys], rotation=30, ha="right", fontsize=7.8)
@@ -8795,8 +8865,8 @@ axes[1].grid(axis="y", alpha=0.3, which="both")
 w2 = 0.38
 c_vals = [reg_summary[k]["test_top1"] for k in bw_all_keys]
 p_vals = [pert_top1_vals[k] for k in bw_all_keys]
-axes[2].bar(xb_all - w2 / 2, c_vals, width=w2, color="#1f77b4", edgecolor="k", lw=0.6, label="Canonical Slice $Q_0$")
-axes[2].bar(xb_all + w2 / 2, p_vals, width=w2, color="#ff7f0e", edgecolor="k", lw=0.6, label="Perturbed Slice $Q_{\\mathrm{jit}}$ ($\\sigma=0.25$)")
+axes[2].bar(xb_all - w2 / 2, c_vals, width=w2, color="#1f77b4", edgecolor="k", lw=0.6, alpha=0.80, label="Canonical Slice $Q_0$")
+axes[2].bar(xb_all + w2 / 2, p_vals, width=w2, color="#ff7f0e", edgecolor="k", lw=0.6, alpha=0.80, label="Perturbed Slice $Q_{\\mathrm{jit}}$ ($\\sigma=0.25$)")
 axes[2].set_xticks(xb_all)
 axes[2].set_xticklabels([reg_summary[k]["short"] for k in bw_all_keys], rotation=30, ha="right", fontsize=7.8)
 axes[2].set_ylabel("CIFAR-100 Test Top-1 Accuracy (%)")
@@ -8850,7 +8920,7 @@ plt.show()
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "12 - Bures–Wasserstein.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "12 - Bures–Wasserstein.ipynb", cells)
 
 
 def build_notebook_13() -> None:
@@ -8902,7 +8972,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -9145,13 +9215,16 @@ for ax, (m_field, ylabel, title, chance_val) in zip(axes, metric_panels):
     ax.axhline(chance_val, color="#888888", ls=":", lw=1.0, alpha=0.8)
     for spec in METHOD_SPECS:
         vals = [ABLATION_RESULTS[spec.key][n][m_field] for n in SAMPLES_PER_CLASS]
-        ls = "--" if spec.key == "ce" else (":" if spec.family == "1D Scalar" else "-")
-        lw = 2.7 if spec.family == "Hybrid" else (2.6 if spec.key in ("ce", "bw_combo5n") else (1.5 if spec.family == "1D Scalar" else 1.9))
-        mk = "*" if spec.family == "Hybrid" else ("^" if spec.key == "ce" else ("s" if spec.family == "1D Scalar" else ("D" if spec.key == "bw_combo5n" else "o")))
-        ms = 7.2 if spec.family == "Hybrid" else (5.2 if spec.key in ("ce", "bw_combo5n") else (3.5 if spec.family == "1D Scalar" else 4.2))
-        zord = 6 if spec.family == "Hybrid" else (5 if spec.key in ("ce", "bw_combo5n") else (2 if spec.family == "1D Scalar" else 3))
+        is_ce = spec.key == "ce"
+        ls = "--" if is_ce else (":" if spec.family == "1D Scalar" else "-")
+        lw = 3.6 if is_ce else (2.1 if (spec.family == "Hybrid" or spec.key == "bw_combo5n") else (1.4 if spec.family == "1D Scalar" else 1.8))
+        mk = "*" if spec.family == "Hybrid" else ("^" if is_ce else ("s" if spec.family == "1D Scalar" else ("D" if spec.key == "bw_combo5n" else "o")))
+        ms = 6.5 if is_ce else (6.2 if spec.family == "Hybrid" else (4.6 if spec.key == "bw_combo5n" else (3.4 if spec.family == "1D Scalar" else 4.0)))
+        zord = 12 if is_ce else (6 if spec.family == "Hybrid" else (5 if spec.key == "bw_combo5n" else (2 if spec.family == "1D Scalar" else 3)))
+        alp = 1.0 if is_ce else 0.80
         ax.plot(
-            n_arr, vals, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+            n_arr, vals, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zord,
+            markeredgecolor=("white" if is_ce else None), markeredgewidth=(0.8 if is_ce else 0.0),
             label=f"{spec.short} ({vals[-1]:.1f}%)",
         )
     ax.set_xscale("log")
@@ -9178,16 +9251,16 @@ fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.5), gridspec_kw={"width_ratios":
 ce_t1_arr = np.array([ABLATION_RESULTS["ce"][n]["test_top1"] for n in SAMPLES_PER_CLASS])
 
 # Panel 0: Signed Gap vs CE (pp)
-axes[0].axhline(0.0, color="#1f77b4", ls="--", lw=1.8, label="Cross-Entropy (0.0 pp)")
+axes[0].axhline(0.0, color="#1f77b4", ls="--", lw=3.2, alpha=1.0, zorder=12, label="Cross-Entropy (0.0 pp)")
 for key in NON_CE_VIABLE_KEYS:
     spec = METHOD_BY_KEY[key]
     vals = np.array([ABLATION_RESULTS[key][n]["test_top1"] for n in SAMPLES_PER_CLASS])
     diff = vals - ce_t1_arr
-    lw = 2.6 if spec.family == "Hybrid" else (2.4 if key == "bw_combo5n" else 1.8)
+    lw = 2.1 if (spec.family == "Hybrid" or key == "bw_combo5n") else 1.7
     mk = "*" if spec.family == "Hybrid" else ("D" if key == "bw_combo5n" else "o")
-    ms = 7.0 if spec.family == "Hybrid" else 4.5
+    ms = 6.2 if spec.family == "Hybrid" else 4.2
     zord = 6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3)
-    axes[0].plot(n_arr, diff, color=spec.color, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({diff[-1]:+.1f})")
+    axes[0].plot(n_arr, diff, color=spec.color, lw=lw, marker=mk, ms=ms, alpha=0.80, zorder=zord, label=f"{spec.short} ({diff[-1]:+.1f})")
 axes[0].set_xscale("log")
 axes[0].set_xticks(SAMPLES_PER_CLASS)
 axes[0].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
@@ -9198,16 +9271,16 @@ axes[0].legend(fontsize=7.0, ncol=2, loc="lower left", framealpha=0.92)
 axes[0].grid(alpha=0.3, which="both")
 
 # Panel 1: Relative Accuracy Retention (% of CE)
-axes[1].axhline(100.0, color="#1f77b4", ls="--", lw=1.8, label="Cross-Entropy (100%)")
+axes[1].axhline(100.0, color="#1f77b4", ls="--", lw=3.2, alpha=1.0, zorder=12, label="Cross-Entropy (100%)")
 for key in NON_CE_VIABLE_KEYS:
     spec = METHOD_BY_KEY[key]
     vals = np.array([ABLATION_RESULTS[key][n]["test_top1"] for n in SAMPLES_PER_CLASS])
     ratio = 100.0 * vals / np.maximum(ce_t1_arr, 1e-6)
-    lw = 2.6 if spec.family == "Hybrid" else (2.4 if key == "bw_combo5n" else 1.8)
+    lw = 2.1 if (spec.family == "Hybrid" or key == "bw_combo5n") else 1.7
     mk = "*" if spec.family == "Hybrid" else ("D" if key == "bw_combo5n" else "o")
-    ms = 7.0 if spec.family == "Hybrid" else 4.5
+    ms = 6.2 if spec.family == "Hybrid" else 4.2
     zord = 6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3)
-    axes[1].plot(n_arr, ratio, color=spec.color, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({ratio[-1]:.1f}%)")
+    axes[1].plot(n_arr, ratio, color=spec.color, lw=lw, marker=mk, ms=ms, alpha=0.80, zorder=zord, label=f"{spec.short} ({ratio[-1]:.1f}%)")
 axes[1].set_xscale("log")
 axes[1].set_xticks(SAMPLES_PER_CLASS)
 axes[1].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
@@ -9229,14 +9302,22 @@ for key in VIABLE_KEYS:
 
 slopes.sort(key=lambda item: item[0], reverse=True)
 y_pos = np.arange(len(slopes))
-axes[2].barh(
+bars_sl = axes[2].barh(
     y_pos,
     [s[0] for s in slopes],
     color=[METHOD_BY_KEY[s[2]].color for s in slopes],
-    edgecolor="k", lw=0.7, alpha=0.88,
+    edgecolor="k", lw=0.7, alpha=0.80,
 )
+for b_sl, (_, _, k_sl) in zip(bars_sl, slopes):
+    if k_sl == "ce":
+        b_sl.set_alpha(1.0)
+        b_sl.set_edgecolor("#111111")
+        b_sl.set_linewidth(2.2)
 axes[2].set_yticks(y_pos)
 axes[2].set_yticklabels([METHOD_BY_KEY[s[2]].short for s in slopes], fontsize=8.5)
+for t_lbl, (_, _, k_sl) in zip(axes[2].get_yticklabels(), slopes):
+    if k_sl == "ce":
+        t_lbl.set_fontweight("bold")
 axes[2].invert_yaxis()
 max_sl = max(s[0] for s in slopes)
 for idx_s, (sl, r2, _) in enumerate(slopes):
@@ -9272,12 +9353,13 @@ fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.4))
 for key in VIABLE_KEYS:
     spec = METHOD_BY_KEY[key]
     gaps = [ABLATION_RESULTS[key][n]["gen_gap"] for n in SAMPLES_PER_CLASS]
-    ls = "--" if key == "ce" else "-"
-    lw = 2.6 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.8
-    mk = "*" if spec.family == "Hybrid" else ("^" if key == "ce" else ("D" if key == "bw_combo5n" else "o"))
-    ms = 6.8 if spec.family == "Hybrid" else 4.5
-    zord = 6 if spec.family == "Hybrid" else (5 if key in ("ce", "bw_combo5n") else 3)
-    axes[0].plot(n_arr, gaps, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({gaps[-1]:+.1f})")
+    is_ce = key == "ce"
+    ls = "--" if is_ce else "-"
+    lw = 3.6 if is_ce else (2.1 if (spec.family == "Hybrid" or key == "bw_combo5n") else 1.7)
+    mk = "*" if spec.family == "Hybrid" else ("^" if is_ce else ("D" if key == "bw_combo5n" else "o"))
+    ms = 6.5 if is_ce else (6.0 if spec.family == "Hybrid" else 4.2)
+    zord = 12 if is_ce else (6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3))
+    axes[0].plot(n_arr, gaps, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=(1.0 if is_ce else 0.80), zorder=zord, label=f"{spec.short} ({gaps[-1]:+.1f})")
 axes[0].axhline(0.0, color="#666666", ls=":", lw=1.0)
 axes[0].set_xscale("log")
 axes[0].set_xticks(SAMPLES_PER_CLASS)
@@ -9297,11 +9379,12 @@ for key in VIABLE_KEYS:
     spec = METHOD_BY_KEY[key]
     tr_v = [ABLATION_RESULTS[key][n]["train_top1"] for n in SAMPLES_PER_CLASS]
     te_v = [ABLATION_RESULTS[key][n]["test_top1"] for n in SAMPLES_PER_CLASS]
-    ls = "--" if key == "ce" else "-"
-    lw = 2.5 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.7
-    axes[1].plot(tr_v, te_v, color=spec.color, ls=ls, lw=lw, alpha=0.88, label=spec.short)
-    axes[1].scatter(tr_v[0], te_v[0], s=42, facecolors="white", edgecolors=spec.color, lw=1.5, zorder=4)
-    axes[1].scatter(tr_v[-1], te_v[-1], s=115, marker="*", color=spec.color, edgecolors="k", lw=0.6, zorder=5)
+    is_ce = key == "ce"
+    ls = "--" if is_ce else "-"
+    lw = 3.5 if is_ce else (2.1 if (spec.family == "Hybrid" or key == "bw_combo5n") else 1.6)
+    axes[1].plot(tr_v, te_v, color=spec.color, ls=ls, lw=lw, alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4), label=spec.short)
+    axes[1].scatter(tr_v[0], te_v[0], s=(60 if is_ce else 40), facecolors="white", edgecolors=spec.color, lw=(2.0 if is_ce else 1.4), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 4))
+    axes[1].scatter(tr_v[-1], te_v[-1], s=(165 if is_ce else 110), marker="*", color=spec.color, edgecolors="k", lw=(1.4 if is_ce else 0.6), alpha=(1.0 if is_ce else 0.80), zorder=(12 if is_ce else 5))
 axes[1].set_xlim(0.0, min(105.0, max_tr_all + 4.0))
 axes[1].set_ylim(0.0, max_te_all + 6.0)
 axes[1].set_xlabel("Train Top-1 Accuracy (%)   [○ = $n=2$, ★ = $n=500$]")
@@ -9315,12 +9398,13 @@ axes[2].axhline(0.50, color="#888888", ls=":", lw=1.1, label="Random (0.50)")
 for key in VIABLE_KEYS:
     spec = METHOD_BY_KEY[key]
     aucs = [ABLATION_RESULTS[key][n]["margin_auroc"] for n in SAMPLES_PER_CLASS]
-    ls = "--" if key == "ce" else "-"
-    lw = 2.6 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.8
-    mk = "*" if spec.family == "Hybrid" else ("^" if key == "ce" else ("D" if key == "bw_combo5n" else "o"))
-    ms = 6.8 if spec.family == "Hybrid" else 4.5
-    zord = 6 if spec.family == "Hybrid" else (5 if key in ("ce", "bw_combo5n") else 3)
-    axes[2].plot(n_arr, aucs, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord, label=f"{spec.short} ({aucs[-1]:.3f})")
+    is_ce = key == "ce"
+    ls = "--" if is_ce else "-"
+    lw = 3.6 if is_ce else (2.1 if (spec.family == "Hybrid" or key == "bw_combo5n") else 1.7)
+    mk = "*" if spec.family == "Hybrid" else ("^" if is_ce else ("D" if key == "bw_combo5n" else "o"))
+    ms = 6.5 if is_ce else (6.0 if spec.family == "Hybrid" else 4.2)
+    zord = 12 if is_ce else (6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3))
+    axes[2].plot(n_arr, aucs, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=(1.0 if is_ce else 0.80), zorder=zord, label=f"{spec.short} ({aucs[-1]:.3f})")
 axes[2].set_xscale("log")
 axes[2].set_xticks(SAMPLES_PER_CLASS)
 axes[2].set_xticklabels([str(n) for n in SAMPLES_PER_CLASS], fontsize=8.5)
@@ -9390,13 +9474,15 @@ for ax, (n_lm, title_lm) in zip(axes, landmarks):
     for key in VIABLE_KEYS:
         spec = METHOD_BY_KEY[key]
         r = ABLATION_RESULTS[key][n_lm]
-        ls = "--" if key == "ce" else "-"
-        lw = 2.6 if (spec.family == "Hybrid" or key in ("ce", "bw_combo5n")) else 1.7
-        mk = "*" if spec.family == "Hybrid" else ("^" if key == "ce" else ("D" if key == "bw_combo5n" else "o"))
-        ms = 6.6 if spec.family == "Hybrid" else 4.2
-        zord = 6 if spec.family == "Hybrid" else (5 if key in ("ce", "bw_combo5n") else 3)
+        is_ce = key == "ce"
+        ls = "--" if is_ce else "-"
+        lw = 3.6 if is_ce else (2.1 if (spec.family == "Hybrid" or key == "bw_combo5n") else 1.6)
+        mk = "*" if spec.family == "Hybrid" else ("^" if is_ce else ("D" if key == "bw_combo5n" else "o"))
+        ms = 6.4 if is_ce else (6.0 if spec.family == "Hybrid" else 4.0)
+        zord = 12 if is_ce else (6 if spec.family == "Hybrid" else (5 if key == "bw_combo5n" else 3))
         ax.plot(
-            r["curve_steps"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+            r["curve_steps"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms,
+            alpha=(1.0 if is_ce else 0.80), zorder=zord,
             label=f"{spec.short} ({r['test_top1']:.1f}%)",
         )
     ax.set_xlabel("Optimizer Step")
@@ -9472,7 +9558,7 @@ for n_pc in SAMPLES_PER_CLASS:
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "13 - data ablation.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "13 - data ablation.ipynb", cells)
 
 
 def build_notebook_14() -> None:
@@ -9518,7 +9604,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -9619,33 +9705,34 @@ for spec in CL_METHOD_SPECS:
 tasks_x = np.arange(1, N_TASKS + 1)
 fig, axes = plt.subplots(1, 3, figsize=(21.0, 6.2), gridspec_kw={"width_ratios": [1.05, 1.05, 1.25]})
 
+_CL_CE_KEYS = {"ce_global", "ce_masked", "etf_ce_masked", "ce_ewc", "ce_ogd", "ce_er", "ce_derpp"}
+_CL_CE_PRIMARY = {"ce_global", "ce_masked"}
+
+
 def _style_for(spec):
+    is_ce_p = spec.key in _CL_CE_PRIMARY
+    is_ce = spec.key in _CL_CE_KEYS
     if spec.group.startswith("A:"):
-        ls = "--" if spec.key.startswith("ce_") or spec.key.startswith("etf_") else ":"
-        lw = 1.9
+        ls = "--" if is_ce else ":"
         mk = "s"
-        ms = 4.6
-        zord = 3
     elif spec.group.startswith("B:"):
-        ls = "-." if spec.key.startswith("ce_") else "-"
-        lw = 2.1
+        ls = "-." if is_ce else "-"
         mk = "D"
-        ms = 4.8
-        zord = 4
     else:
-        ls = "--" if spec.key.startswith("ce_") else "-"
-        lw = 2.8 if spec.key.startswith("hybrid_") else 2.2
+        ls = "--" if is_ce else "-"
         mk = "*" if spec.key.startswith("hybrid_") else "^"
-        ms = 7.4 if spec.key.startswith("hybrid_") else 5.2
-        zord = 6 if spec.key.startswith("hybrid_") else 5
-    return ls, lw, mk, ms, zord
+    lw = 3.5 if is_ce_p else (2.8 if is_ce else (2.1 if spec.key.startswith("hybrid_") else 1.7))
+    ms = 6.0 if is_ce_p else (5.2 if is_ce else (6.2 if spec.key.startswith("hybrid_") else 4.2))
+    zord = 12 if is_ce_p else (9 if is_ce else (6 if spec.key.startswith("hybrid_") else 4))
+    alp = 1.0 if is_ce else 0.80
+    return ls, lw, mk, ms, zord, alp
 
 # Panel 0: CIL Average Accuracy vs Task
 for spec in CL_METHOD_SPECS:
     r = CL_RESULTS[spec.key]
-    ls, lw, mk, ms, zord = _style_for(spec)
+    ls, lw, mk, ms, zord, alp = _style_for(spec)
     axes[0].plot(
-        tasks_x, r["cil_avg_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        tasks_x, r["cil_avg_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zord,
         label=f"{spec.short} ({r['cil_avg_curve'][-1]:.1f}%)",
     )
 axes[0].set_xticks(tasks_x)
@@ -9659,9 +9746,9 @@ axes[0].grid(alpha=0.3)
 # Panel 1: TIL Average Accuracy vs Task
 for spec in CL_METHOD_SPECS:
     r = CL_RESULTS[spec.key]
-    ls, lw, mk, ms, zord = _style_for(spec)
+    ls, lw, mk, ms, zord, alp = _style_for(spec)
     axes[1].plot(
-        tasks_x, r["til_avg_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        tasks_x, r["til_avg_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zord,
         label=f"{spec.short} ({r['til_avg_curve'][-1]:.1f}%)",
     )
 axes[1].set_xticks(tasks_x)
@@ -9678,12 +9765,21 @@ til_vals = [CL_RESULTS[s.key]["til_summary"]["final_avg"] for s in CL_METHOD_SPE
 cil_vals = [CL_RESULTS[s.key]["cil_summary"]["final_avg"] for s in CL_METHOD_SPECS]
 colors = [s.color for s in CL_METHOD_SPECS]
 
-axes[2].barh(y_pos, til_vals, color=colors, alpha=0.30, edgecolor=colors, lw=1.1, height=0.72, label="TIL (Oracle Task-ID)")
-axes[2].barh(y_pos, cil_vals, color=colors, alpha=0.92, edgecolor="k", lw=0.6, height=0.46, label="CIL (Task-Agnostic)")
+b_til = axes[2].barh(y_pos, til_vals, color=colors, alpha=0.28, edgecolor=colors, lw=1.0, height=0.72, label="TIL (Oracle Task-ID)")
+b_cil = axes[2].barh(y_pos, cil_vals, color=colors, alpha=0.80, edgecolor="#333", lw=0.6, height=0.46, label="CIL (Task-Agnostic)")
+for bt, bc, s in zip(b_til, b_cil, CL_METHOD_SPECS):
+    if s.key in _CL_CE_KEYS:
+        bc.set_alpha(1.0)
+        bc.set_edgecolor("#111111")
+        bc.set_linewidth(2.0 if s.key in _CL_CE_PRIMARY else 1.5)
+        bt.set_linewidth(1.6)
 axes[2].axhline(4.5, color="#555555", ls="--", lw=1.0, alpha=0.7)
 axes[2].axhline(8.5, color="#555555", ls="--", lw=1.0, alpha=0.7)
 axes[2].set_yticks(y_pos)
 axes[2].set_yticklabels([s.short for s in CL_METHOD_SPECS], fontsize=8.5)
+for t_lbl, s in zip(axes[2].get_yticklabels(), CL_METHOD_SPECS):
+    if s.key in _CL_CE_KEYS:
+        t_lbl.set_fontweight("bold")
 axes[2].invert_yaxis()
 max_v = max(til_vals)
 for idx_m, (cv, tv) in enumerate(zip(cil_vals, til_vals)):
@@ -9716,14 +9812,15 @@ fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.6))
 # Panel 0: TIL Stability vs Plasticity
 for spec in CL_METHOD_SPECS:
     ts = CL_RESULTS[spec.key]["til_summary"]
-    _, _, mk, ms, zord = _style_for(spec)
+    _, _, mk, ms, zord, alp = _style_for(spec)
+    is_ce = spec.key in _CL_CE_KEYS
     axes[0].scatter(
         ts["final_new_task"], ts["old_retention"], color=spec.color, marker=mk, s=(ms * 2.4) ** 2,
-        edgecolors="k", lw=0.7, zorder=zord, label=spec.short,
+        edgecolors=("#111111" if is_ce else "#333333"), lw=(1.8 if is_ce else 0.7), alpha=alp, zorder=zord, label=spec.short,
     )
     axes[0].annotate(
         spec.short, (ts["final_new_task"], ts["old_retention"]),
-        xytext=(5, 3), textcoords="offset points", fontsize=7.2, color=spec.color, fontweight="bold" if spec.key.startswith("hybrid_") else "normal",
+        xytext=(5, 3), textcoords="offset points", fontsize=7.2, color=spec.color, fontweight="bold" if (is_ce or spec.key.startswith("hybrid_")) else "normal",
     )
 axes[0].set_xlabel("Plasticity: Task-5 TIL Accuracy (%)")
 axes[0].set_ylabel("Stability: Mean Tasks 1–4 TIL Retention (%)")
@@ -9733,14 +9830,15 @@ axes[0].grid(alpha=0.3)
 # Panel 1: CIL Stability vs Plasticity
 for spec in CL_METHOD_SPECS:
     cs = CL_RESULTS[spec.key]["cil_summary"]
-    _, _, mk, ms, zord = _style_for(spec)
+    _, _, mk, ms, zord, alp = _style_for(spec)
+    is_ce = spec.key in _CL_CE_KEYS
     axes[1].scatter(
         cs["final_new_task"], cs["old_retention"], color=spec.color, marker=mk, s=(ms * 2.4) ** 2,
-        edgecolors="k", lw=0.7, zorder=zord,
+        edgecolors=("#111111" if is_ce else "#333333"), lw=(1.8 if is_ce else 0.7), alpha=alp, zorder=zord,
     )
     axes[1].annotate(
         spec.short, (cs["final_new_task"], cs["old_retention"]),
-        xytext=(5, 3), textcoords="offset points", fontsize=7.2, color=spec.color, fontweight="bold" if spec.key.startswith("hybrid_") else "normal",
+        xytext=(5, 3), textcoords="offset points", fontsize=7.2, color=spec.color, fontweight="bold" if (is_ce or spec.key.startswith("hybrid_")) else "normal",
     )
 axes[1].set_xlabel("Plasticity: Task-5 CIL Accuracy (%)")
 axes[1].set_ylabel("Stability: Mean Tasks 1–4 CIL Retention (%)")
@@ -9751,9 +9849,9 @@ axes[1].grid(alpha=0.3)
 axes[2].axhline(0.50, color="#888888", ls=":", lw=1.0)
 for spec in CL_METHOD_SPECS:
     r = CL_RESULTS[spec.key]
-    ls, lw, mk, ms, zord = _style_for(spec)
+    ls, lw, mk, ms, zord, alp = _style_for(spec)
     axes[2].plot(
-        tasks_x, r["auroc_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        tasks_x, r["auroc_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zord,
         label=f"{spec.short} ({r['final_auroc']:.3f})",
     )
 axes[2].set_xticks(tasks_x)
@@ -9787,13 +9885,13 @@ fig, axes = plt.subplots(1, 2, figsize=(17.5, 5.4))
 
 for spec in CL_METHOD_SPECS:
     r = CL_RESULTS[spec.key]
-    ls, lw, mk, ms, zord = _style_for(spec)
+    ls, lw, mk, ms, zord, alp = _style_for(spec)
     axes[0].plot(
-        tasks_x, r["t1_feat_cos_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        tasks_x, r["t1_feat_cos_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zord,
         label=f"{spec.short} ({r['t1_feat_cos_curve'][-1]:.3f})",
     )
     axes[1].plot(
-        tasks_x, r["t1_metric_drift_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        tasks_x, r["t1_metric_drift_curve"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zord,
         label=f"{spec.short} ({r['t1_metric_drift_curve'][-1]:.3f})",
     )
 
@@ -9896,7 +9994,7 @@ for grp_name, ref_key in [
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "14 - continual learning.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "14 - continual learning.ipynb", cells)
 
 
 def build_notebook_15() -> None:
@@ -9939,7 +10037,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -10159,12 +10257,21 @@ raw_eces = [SUITE["ood"][k]["cal_raw"]["ece"] for k in keys]
 ts_eces = [SUITE["ood"][k]["cal_ts"]["ece"] for k in keys]
 cols = [ROB_METHOD_BY_KEY[k].color for k in keys]
 
-axes[0].barh(y_pos, raw_eces, color=cols, alpha=0.28, edgecolor=cols, lw=1.0, height=0.72, label="Raw ECE (T = 1)")
-axes[0].barh(y_pos, ts_eces, color=cols, alpha=0.92, edgecolor="k", lw=0.6, height=0.44, label="Post-TS ECE (T = T*)")
+b_re = axes[0].barh(y_pos, raw_eces, color=cols, alpha=0.25, edgecolor=cols, lw=1.0, height=0.72, label="Raw ECE (T = 1)")
+b_te = axes[0].barh(y_pos, ts_eces, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, height=0.44, label="Post-TS ECE (T = T*)")
+for br, bt, k in zip(b_re, b_te, keys):
+    if k in ("ce", "ce_ls", "ce_gradpen"):
+        bt.set_alpha(1.0)
+        bt.set_edgecolor("#111111")
+        bt.set_linewidth(2.0 if k == "ce" else 1.5)
+        br.set_linewidth(1.5)
 axes[0].axhline(2.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[0].axhline(7.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[0].set_yticks(y_pos)
 axes[0].set_yticklabels([ROB_METHOD_BY_KEY[k].short for k in keys], fontsize=8.5)
+for t_lbl, k in zip(axes[0].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls", "ce_gradpen"):
+        t_lbl.set_fontweight("bold")
 axes[0].invert_yaxis()
 max_e = max(max(raw_eces), 0.12)
 for idx_m, (re, te) in enumerate(zip(raw_eces, ts_eces)):
@@ -10187,9 +10294,11 @@ for k in rel_keys:
             xs.append(c_v)
             ys.append(a_v)
     ls = "--" if spec.family == "Baseline" else "-"
-    lw = 2.5 if spec.family == "Hybrid" else 1.9
-    mk = "*" if spec.family == "Hybrid" else ("D" if k == "bw_combo5n" else "o")
-    axes[1].plot(xs, ys, color=spec.color, ls=ls, lw=lw, marker=mk, ms=5.5, label=f"{spec.short} (ECE={ct['ece']:.3f})")
+    is_ce_p = k == "ce"
+    is_ce_b = spec.family == "Baseline"
+    lw = 3.6 if is_ce_p else (2.8 if is_ce_b else 2.0)
+    mk = "*" if spec.family == "Hybrid" else ("^" if is_ce_b else ("D" if k == "bw_combo5n" else "o"))
+    axes[1].plot(xs, ys, color=spec.color, ls=ls, lw=lw, marker=mk, ms=(6.0 if is_ce_b else 5.0), alpha=(1.0 if is_ce_b else 0.80), zorder=(12 if is_ce_p else (9 if is_ce_b else 4)), label=f"{spec.short} (ECE={ct['ece']:.3f})")
 axes[1].set_xlim(0.0, 1.02)
 axes[1].set_ylim(0.0, 1.02)
 axes[1].set_xlabel("Predicted Confidence (Post-TS)")
@@ -10203,13 +10312,15 @@ cov_x = np.array([20.0, 40.0, 60.0, 80.0, 100.0])
 for spec in ROB_METHOD_SPECS:
     ct = SUITE["ood"][spec.key]["cal_ts"]
     risk_pct = np.array(ct["risk_at_cov"]) * 100.0
-    ls = "--" if spec.family == "Baseline" else ("-" if spec.family == "Hybrid" else ":")
-    lw = 2.6 if spec.family == "Hybrid" else (2.2 if spec.key in ("ce", "bw_combo5n") else 1.7)
-    mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
-    ms = 6.8 if spec.family == "Hybrid" else 4.5
-    zord = 6 if spec.family == "Hybrid" else (5 if spec.key == "ce" else 3)
+    is_ce_p = spec.key == "ce"
+    is_ce_b = spec.family == "Baseline"
+    ls = "--" if is_ce_b else ("-" if spec.family == "Hybrid" else ":")
+    lw = 3.6 if is_ce_p else (2.8 if is_ce_b else (2.1 if spec.family == "Hybrid" else 1.7))
+    mk = "*" if spec.family == "Hybrid" else ("^" if is_ce_b else "o")
+    ms = 6.2 if is_ce_p else (5.2 if is_ce_b else (6.0 if spec.family == "Hybrid" else 4.2))
+    zord = 12 if is_ce_p else (9 if is_ce_b else (6 if spec.family == "Hybrid" else 4))
     axes[2].plot(
-        cov_x, risk_pct, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zord,
+        cov_x, risk_pct, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=(1.0 if is_ce_b else 0.80), zorder=zord,
         label=f"{spec.short} (AURC={ct['aurc']:.3f})",
     )
 axes[2].set_xticks(cov_x)
@@ -10238,11 +10349,13 @@ In real deployments, an OOD detector is only useful if it does not sacrifice in-
 fig, axes = plt.subplots(1, 3, figsize=(21.0, 5.6))
 
 def _marker_for(spec):
-    if spec.family == "Hybrid":
-        return "*", 170, 6
+    if spec.key == "ce":
+        return "D", 165, 12, 1.0, 2.0
     if spec.family == "Baseline":
-        return "^", 95, 5
-    return "o", 80, 4
+        return "^", 140, 9, 1.0, 1.6
+    if spec.family == "Hybrid":
+        return "*", 155, 6, 0.80, 0.8
+    return "o", 85, 4, 0.80, 0.7
 
 # Panel 0: Clean Top-1 vs Near-OOD (CIFAR-10) Best AUROC
 p0_off = {
@@ -10261,12 +10374,12 @@ for spec in ROB_METHOD_SPECS:
     c_acc = SUITE["train"][spec.key]["clean_top1"]
     od = SUITE["ood"][spec.key]
     c10_auc = max(od["ood"]["cifar10"][d]["auroc"] for d in od["detector_names"])
-    mk, sz, zo = _marker_for(spec)
-    axes[0].scatter(c_acc, c10_auc, color=spec.color, marker=mk, s=sz, edgecolors="k", lw=0.7, zorder=zo)
+    mk, sz, zo, alp, elw = _marker_for(spec)
+    axes[0].scatter(c_acc, c10_auc, color=spec.color, marker=mk, s=sz, edgecolors="k", lw=elw, alpha=alp, zorder=zo)
     dx, dy = p0_off.get(spec.key, (5, 3))
     axes[0].annotate(
         spec.short, (c_acc, c10_auc), xytext=(dx, dy), textcoords="offset points",
-        fontsize=7.6, color=spec.color, fontweight="bold" if spec.family == "Hybrid" else "normal",
+        fontsize=7.6, color=spec.color, fontweight="bold" if spec.family in ("Baseline", "Hybrid") else "normal",
     )
 axes[0].set_xlim(27.5, 51.5)
 axes[0].set_xlabel("Clean CIFAR-100 Top-1 Accuracy (%)")
@@ -10291,12 +10404,12 @@ for spec in ROB_METHOD_SPECS:
     c_acc = SUITE["train"][spec.key]["clean_top1"]
     od = SUITE["ood"][spec.key]
     real_auc = max(0.5 * (od["ood"]["cifar10"][d]["auroc"] + od["ood"]["svhn"][d]["auroc"]) for d in od["detector_names"])
-    mk, sz, zo = _marker_for(spec)
-    axes[1].scatter(c_acc, real_auc, color=spec.color, marker=mk, s=sz, edgecolors="k", lw=0.7, zorder=zo)
+    mk, sz, zo, alp, elw = _marker_for(spec)
+    axes[1].scatter(c_acc, real_auc, color=spec.color, marker=mk, s=sz, edgecolors="k", lw=elw, alpha=alp, zorder=zo)
     dx, dy = p1_off.get(spec.key, (5, 3))
     axes[1].annotate(
         spec.short, (c_acc, real_auc), xytext=(dx, dy), textcoords="offset points",
-        fontsize=7.6, color=spec.color, fontweight="bold" if spec.family == "Hybrid" else "normal",
+        fontsize=7.6, color=spec.color, fontweight="bold" if spec.family in ("Baseline", "Hybrid") else "normal",
     )
 axes[1].set_xlim(27.5, 51.5)
 axes[1].set_xlabel("Clean CIFAR-100 Top-1 Accuracy (%)")
@@ -10306,11 +10419,19 @@ axes[1].grid(alpha=0.3)
 
 # Panel 2: Mean 6-OOD FPR@95%TPR Leaderboard (Lower is Better)
 fpr_vals = [SUITE["ood"][k]["best_mean_ood_fpr95"] * 100.0 for k in keys]
-axes[2].barh(y_pos, fpr_vals, color=cols, alpha=0.88, edgecolor="k", lw=0.6, height=0.64)
+b_fpr = axes[2].barh(y_pos, fpr_vals, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, height=0.64)
+for b_f, k in zip(b_fpr, keys):
+    if k in ("ce", "ce_ls", "ce_gradpen"):
+        b_f.set_alpha(1.0)
+        b_f.set_edgecolor("#111111")
+        b_f.set_linewidth(2.0 if k == "ce" else 1.5)
 axes[2].axhline(2.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[2].axhline(7.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[2].set_yticks(y_pos)
 axes[2].set_yticklabels([ROB_METHOD_BY_KEY[k].short for k in keys], fontsize=8.5)
+for t_lbl, k in zip(axes[2].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls", "ce_gradpen"):
+        t_lbl.set_fontweight("bold")
 axes[2].invert_yaxis()
 max_f = max(fpr_vals)
 for idx_m, fv in enumerate(fpr_vals):
@@ -10327,7 +10448,7 @@ plt.show()
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "15 - ood detection and calibration.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "15 - ood detection and calibration.ipynb", cells)
 
 
 def build_notebook_16() -> None:
@@ -10353,7 +10474,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -10445,11 +10566,13 @@ linf_x = np.array(SUITE["robust"]["ce"]["linf_epsilons"]) * 255.0
 l2_x = np.array(SUITE["robust"]["ce"]["l2_epsilons"])
 
 def _line_style(spec):
-    if spec.family == "Hybrid":
-        return "-", 2.6, "*", 7.0, 6
+    if spec.key == "ce":
+        return "--", 3.6, "^", 6.2, 12, 1.0
     if spec.family == "Baseline":
-        return "--", 2.1, "^", 5.2, 5
-    return "-", 1.8, "o", 4.5, 4
+        return "--", 2.9, "^", 5.4, 9, 1.0
+    if spec.family == "Hybrid":
+        return "-", 2.1, "*", 6.4, 6, 0.80
+    return "-", 1.7, "o", 4.3, 4, 0.80
 
 fig, axes = plt.subplots(2, 2, figsize=(18.5, 10.2))
 panels = [
@@ -10462,9 +10585,9 @@ panels = [
 for ax, xv, field, ttl, xl, ref_idx in panels:
     for spec in ROB_METHOD_SPECS:
         yv = SUITE["robust"][spec.key][field]
-        ls, lw, mk, ms, zo = _line_style(spec)
+        ls, lw, mk, ms, zo, alp = _line_style(spec)
         ax.plot(
-            xv, yv, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo,
+            xv, yv, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo,
             label=f"{spec.short} ({yv[ref_idx]:.1f}%)",
         )
     ax.set_xticks(xv)
@@ -10541,13 +10664,16 @@ for ci, k in enumerate(t_keys):
     ce_src_target.append(float(t_mat[0, ci]))
     spec = ROB_METHOD_BY_KEY[k]
     c_acc = SUITE["train"][k]["clean_top1"]
-    mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
-    sz = 180 if spec.family == "Hybrid" else 90
-    axes[1].scatter(c_acc, off_diag_target[-1], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=0.7, zorder=5)
+    mk = "D" if k == "ce" else ("^" if spec.family == "Baseline" else ("*" if spec.family == "Hybrid" else "o"))
+    sz = 165 if k == "ce" else (140 if spec.family == "Baseline" else (160 if spec.family == "Hybrid" else 90))
+    elw = 2.0 if k == "ce" else (1.6 if spec.family == "Baseline" else 0.7)
+    alp = 1.0 if spec.family == "Baseline" else 0.80
+    zo = 12 if k == "ce" else (9 if spec.family == "Baseline" else 5)
+    axes[1].scatter(c_acc, off_diag_target[-1], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=elw, alpha=alp, zorder=zo)
     dx, dy = tr_off.get(k, (5, 3))
     axes[1].annotate(
         spec.short, (c_acc, off_diag_target[-1]), xytext=(dx, dy), textcoords="offset points",
-        fontsize=8.0, color=spec.color, fontweight="bold" if spec.family == "Hybrid" else "normal",
+        fontsize=8.0, color=spec.color, fontweight="bold" if spec.family in ("Baseline", "Hybrid") else "normal",
     )
 axes[1].set_xlim(27.5, 51.5)
 axes[1].set_xlabel("Clean CIFAR-100 Top-1 Accuracy (%)")
@@ -10656,8 +10782,8 @@ for ax, grp in zip(axes, groups_list):
         curve = [rb["clean_corr_subset_acc"]] + [
             float(np.mean([rb["corruptions"][c][s_i] for c in grp_corrs])) for s_i in range(5)
         ]
-        ls, lw, mk, ms, zo = _line_style(spec)
-        ax.plot(sevs, curve, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo, label=spec.short)
+        ls, lw, mk, ms, zo, alp = _line_style(spec)
+        ax.plot(sevs, curve, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo, label=spec.short)
     ax.set_xticks(sevs)
     ax.set_xticklabels(["Clean", "S1", "S2", "S3", "S4", "S5"], fontsize=8.5)
     ax.set_xlabel("Corruption Severity")
@@ -10723,13 +10849,16 @@ mech_offs = [
 for p_i, (ax, xv, yv, xl, yl, logx) in enumerate(scatter_specs):
     rho = float(spearmanr(xv, yv).statistic)
     for idx_m, spec in enumerate(ROB_METHOD_SPECS):
-        mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
-        sz = 180 if spec.family == "Hybrid" else 90
-        ax.scatter(xv[idx_m], yv[idx_m], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=0.7, zorder=5)
+        is_ce_p = spec.key == "ce"
+        is_ce_b = spec.family == "Baseline"
+        mk = "D" if is_ce_p else ("^" if is_ce_b else ("*" if spec.family == "Hybrid" else "o"))
+        sz = 165 if is_ce_p else (140 if is_ce_b else (160 if spec.family == "Hybrid" else 90))
+        elw = 2.0 if is_ce_p else (1.6 if is_ce_b else 0.7)
+        ax.scatter(xv[idx_m], yv[idx_m], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=elw, alpha=(1.0 if is_ce_b else 0.80), zorder=(12 if is_ce_p else (9 if is_ce_b else 5)))
         dx, dy = mech_offs[p_i].get(spec.key, (5, 3))
         ax.annotate(
             spec.short, (xv[idx_m], yv[idx_m]), xytext=(dx, dy), textcoords="offset points",
-            fontsize=7.6, color=spec.color, fontweight="bold" if spec.family == "Hybrid" else "normal",
+            fontsize=7.6, color=spec.color, fontweight="bold" if spec.family in ("Baseline", "Hybrid") else "normal",
         )
     if logx:
         ax.set_xscale("log")
@@ -10747,7 +10876,7 @@ plt.show()
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "16 - corruptions and adversarial robustness.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "16 - corruptions and adversarial robustness.ipynb", cells)
 
 
 def build_notebook_17() -> None:
@@ -10781,7 +10910,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -10938,12 +11067,21 @@ cols = [FS_METHOD_BY_KEY[k].color for k in keys]
 # Panel 0: Zero-Shot Retrieval Recall@1 (0th-order vs Dual-order)
 r1_0 = [FS["results"][k]["retrieval"]["retrieval_0th"]["recall1"] for k in keys]
 r1_d = [FS["results"][k]["retrieval"]["retrieval_dual"]["recall1"] for k in keys]
-axes[0].barh(y_pos - 0.17, r1_0, height=0.32, color=cols, alpha=0.45, edgecolor=cols, lw=1.0, label="0th-Order Cosine")
-axes[0].barh(y_pos + 0.17, r1_d, height=0.32, color=cols, alpha=0.92, edgecolor="k", lw=0.6, label="Dual-Order (0th + 1st)")
+b_r0 = axes[0].barh(y_pos - 0.17, r1_0, height=0.32, color=cols, alpha=0.40, edgecolor=cols, lw=1.0, label="0th-Order Cosine")
+b_rd = axes[0].barh(y_pos + 0.17, r1_d, height=0.32, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, label="Dual-Order (0th + 1st)")
+for b0_, bd_, k in zip(b_r0, b_rd, keys):
+    if k in ("ce", "ce_ls", "cos_ce"):
+        bd_.set_alpha(1.0)
+        bd_.set_edgecolor("#111111")
+        bd_.set_linewidth(2.0 if k == "ce" else 1.5)
+        b0_.set_linewidth(1.5)
 axes[0].axhline(2.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[0].axhline(5.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[0].set_yticks(y_pos)
 axes[0].set_yticklabels([FS_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+for t_lbl, k in zip(axes[0].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls", "cos_ce"):
+        t_lbl.set_fontweight("bold")
 axes[0].invert_yaxis()
 max_r1 = max(max(r1_0), max(r1_d))
 for i_m, (v0, vd) in enumerate(zip(r1_0, r1_d)):
@@ -10968,13 +11106,16 @@ fs_p1_off = {
     "grass": (6, 2),
 }
 for i_m, spec in enumerate(FS_METHOD_SPECS):
-    mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
-    sz = 185 if spec.family == "Hybrid" else 95
-    axes[1].scatter(rk_vals[i_m], fs5_vals[i_m], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=0.7, zorder=5)
+    is_ce_p = spec.key == "ce"
+    is_ce_b = spec.family == "Baseline"
+    mk = "D" if is_ce_p else ("^" if is_ce_b else ("*" if spec.family == "Hybrid" else "o"))
+    sz = 165 if is_ce_p else (140 if is_ce_b else (160 if spec.family == "Hybrid" else 90))
+    elw = 2.0 if is_ce_p else (1.6 if is_ce_b else 0.7)
+    axes[1].scatter(rk_vals[i_m], fs5_vals[i_m], color=spec.color, marker=mk, s=sz, edgecolors="k", lw=elw, alpha=(1.0 if is_ce_b else 0.80), zorder=(12 if is_ce_p else (9 if is_ce_b else 5)))
     dx, dy = fs_p1_off.get(spec.key, (6, 3))
     axes[1].annotate(
         spec.short, (rk_vals[i_m], fs5_vals[i_m]), xytext=(dx, dy), textcoords="offset points",
-        fontsize=8.0, color=spec.color, fontweight="bold" if spec.family == "Hybrid" else "normal",
+        fontsize=8.0, color=spec.color, fontweight="bold" if spec.family in ("Baseline", "Hybrid") else "normal",
     )
 axes[1].set_xlim(min(rk_vals) * 0.68, max(rk_vals) * 1.15)
 axes[1].set_xlabel("Unseen-Class Effective Representation Rank (max = 96)")
@@ -10985,11 +11126,19 @@ axes[1].grid(alpha=0.3)
 # Panel 2: Unseen-Class Cosine Margin Gap (Intra - Inter) + Fisher Ratio
 gaps = [FS["results"][k]["retrieval"]["cos_gap"] for k in keys]
 fish = [FS["results"][k]["retrieval"]["fisher_ratio"] for k in keys]
-axes[2].barh(y_pos, gaps, color=cols, alpha=0.88, edgecolor="k", lw=0.6, height=0.62)
+b_gp = axes[2].barh(y_pos, gaps, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, height=0.62)
+for bg_, k in zip(b_gp, keys):
+    if k in ("ce", "ce_ls", "cos_ce"):
+        bg_.set_alpha(1.0)
+        bg_.set_edgecolor("#111111")
+        bg_.set_linewidth(2.0 if k == "ce" else 1.5)
 axes[2].axhline(2.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[2].axhline(5.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[2].set_yticks(y_pos)
 axes[2].set_yticklabels([FS_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+for t_lbl, k in zip(axes[2].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls", "cos_ce"):
+        t_lbl.set_fontweight("bold")
 axes[2].invert_yaxis()
 max_g = max(gaps)
 for i_m, (gv, fv) in enumerate(zip(gaps, fish)):
@@ -11027,11 +11176,15 @@ for ax, ds_k, ttl in [
         tr = FS["results"][spec.key]["transfer"][ds_k]
         y_0 = [tr["shot10_0th"], tr["shot50_0th"], tr["full_0th"]]
         y_d = [tr["shot10_dual"], tr["shot50_dual"], tr["full_dual"]]
-        lw = 2.6 if spec.family == "Hybrid" else (2.1 if spec.family == "Baseline" else 1.8)
-        mk = "*" if spec.family == "Hybrid" else ("^" if spec.family == "Baseline" else "o")
-        ms = 7.4 if spec.family == "Hybrid" else 5.2
-        ax.plot(shot_x, y_d, color=spec.color, ls="-", lw=lw, marker=mk, ms=ms, label=f"{spec.short} (Dual {y_d[-1]:.1f}%, 0th {y_0[-1]:.1f}%)")
-        ax.plot(shot_x, y_0, color=spec.color, ls=":", lw=1.2, alpha=0.65)
+        is_ce_p = spec.key == "ce"
+        is_ce_b = spec.family == "Baseline"
+        lw = 3.6 if is_ce_p else (2.9 if is_ce_b else (2.1 if spec.family == "Hybrid" else 1.7))
+        mk = "*" if spec.family == "Hybrid" else ("^" if is_ce_b else "o")
+        ms = 6.4 if is_ce_p else (5.5 if is_ce_b else (6.4 if spec.family == "Hybrid" else 4.6))
+        alp = 1.0 if is_ce_b else 0.80
+        zo = 12 if is_ce_p else (9 if is_ce_b else 5)
+        ax.plot(shot_x, y_d, color=spec.color, ls=("--" if is_ce_b else "-"), lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo, label=f"{spec.short} (Dual {y_d[-1]:.1f}%, 0th {y_0[-1]:.1f}%)")
+        ax.plot(shot_x, y_0, color=spec.color, ls=":", lw=(1.8 if is_ce_b else 1.1), alpha=(0.85 if is_ce_b else 0.55), zorder=zo - 1)
     ax.set_xticks(shot_x)
     ax.set_xticklabels(shot_lbls, fontsize=9.0)
     ax.set_ylabel("Target Test Top-1 Accuracy (%)")
@@ -11045,7 +11198,7 @@ plt.show()
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "17 - few-shot and cross-domain transfer.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "17 - few-shot and cross-domain transfer.ipynb", cells)
 
 
 def build_notebook_18() -> None:
@@ -11082,7 +11235,7 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path.cwd()
-for p in [Path.cwd(), Path.cwd().parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
     if (p / "config.yaml").exists():
         PROJECT_ROOT = p
         if str(p / "src") not in sys.path:
@@ -11185,17 +11338,21 @@ sym_x = np.array([0, 20, 40, 60])
 sym_keys = ["clean_0", "sym_20", "sym_40", "sym_60"]
 
 def _ln_style(spec):
+    if spec.key == "ce":
+        return "--", 3.6, "^", 6.2, 12, 1.0
+    if spec.key == "ce_ls":
+        return "--", 2.9, "^", 5.4, 9, 1.0
     if spec.family.startswith("Hybrid"):
-        return "-", 2.6, "*", 7.2, 6
-    if spec.family in ("Baseline", "Classical NR"):
-        return "--", 2.0, "^", 5.2, 5
-    return "-", 1.9, "o", 4.8, 4
+        return "-", 2.1, "*", 6.4, 6, 0.80
+    if spec.family == "Classical NR":
+        return "-.", 1.9, "s", 4.8, 5, 0.80
+    return "-", 1.7, "o", 4.5, 4, 0.80
 
 for spec in LN_METHOD_SPECS:
     yv = [LN["results"][spec.key][rk]["final_test_top1"] for rk in sym_keys]
-    ls, lw, mk, ms, zo = _ln_style(spec)
+    ls, lw, mk, ms, zo, alp = _ln_style(spec)
     axes[1].plot(
-        sym_x, yv, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo,
+        sym_x, yv, color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo,
         label=f"{spec.short} (40%S: {yv[2]:.1f}%)",
     )
 axes[1].set_xticks(sym_x)
@@ -11235,9 +11392,9 @@ fig, axes = plt.subplots(2, 3, figsize=(20.5, 9.6), sharex=True)
 for c_i, (rk, ttl) in enumerate(traj_regimes):
     for spec in LN_METHOD_SPECS:
         r = LN["results"][spec.key][rk]
-        ls, lw, mk, ms, zo = _ln_style(spec)
-        axes[0, c_i].plot(r["curve_epochs"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo, label=spec.short)
-        axes[1, c_i].plot(r["curve_epochs"], r["curve_noisy_mem"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, zorder=zo)
+        ls, lw, mk, ms, zo, alp = _ln_style(spec)
+        axes[0, c_i].plot(r["curve_epochs"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo, label=spec.short)
+        axes[1, c_i].plot(r["curve_epochs"], r["curve_noisy_mem"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo)
     axes[0, c_i].set_title(ttl, fontsize=11.0, fontweight="bold")
     axes[0, c_i].grid(alpha=0.3)
     axes[1, c_i].set_xlabel("Training Epoch")
@@ -11274,12 +11431,21 @@ cols = [LN_METHOD_BY_KEY[k].color for k in keys]
 # Panel 0: Peak vs Final Clean Test Accuracy at 40% Symmetric Noise
 peak40 = [LN["results"][k]["sym_40"]["peak_test_top1"] for k in keys]
 fin40 = [LN["results"][k]["sym_40"]["final_test_top1"] for k in keys]
-axes[0].barh(y_pos, peak40, color=cols, alpha=0.30, edgecolor=cols, lw=1.0, height=0.72, label="Peak Clean Test (Oracle Early-Stop)")
-axes[0].barh(y_pos, fin40, color=cols, alpha=0.92, edgecolor="k", lw=0.6, height=0.44, label="Final Clean Test (Epoch 30)")
+b_pk = axes[0].barh(y_pos, peak40, color=cols, alpha=0.26, edgecolor=cols, lw=1.0, height=0.72, label="Peak Clean Test (Oracle Early-Stop)")
+b_fn = axes[0].barh(y_pos, fin40, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, height=0.44, label="Final Clean Test (Epoch 30)")
+for bp, bf, k in zip(b_pk, b_fn, keys):
+    if k in ("ce", "ce_ls"):
+        bf.set_alpha(1.0)
+        bf.set_edgecolor("#111111")
+        bf.set_linewidth(2.0 if k == "ce" else 1.5)
+        bp.set_linewidth(1.5)
 axes[0].axhline(3.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[0].axhline(6.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[0].set_yticks(y_pos)
 axes[0].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.6)
+for t_lbl, k in zip(axes[0].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls"):
+        t_lbl.set_fontweight("bold")
 axes[0].invert_yaxis()
 max_p40 = max(peak40)
 for i_m, (pk, fn) in enumerate(zip(peak40, fin40)):
@@ -11293,12 +11459,21 @@ axes[0].grid(axis="x", alpha=0.3)
 # Panel 1: Implicit Self-Denoising (Predicting Hidden True Label on Corrupted Train Samples)
 den_s40 = [LN["results"][k]["sym_40"]["final_noisy_true_acc"] for k in keys]
 den_a40 = [LN["results"][k]["asym_40"]["final_noisy_true_acc"] for k in keys]
-axes[1].barh(y_pos - 0.17, den_s40, height=0.32, color=cols, alpha=0.92, edgecolor="k", lw=0.6, label="40% Sym (Corrupted Subset)")
-axes[1].barh(y_pos + 0.17, den_a40, height=0.32, color=cols, alpha=0.45, edgecolor=cols, lw=1.0, label="40% Asym (Corrupted Subset)")
+b_ds = axes[1].barh(y_pos - 0.17, den_s40, height=0.32, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, label="40% Sym (Corrupted Subset)")
+b_da = axes[1].barh(y_pos + 0.17, den_a40, height=0.32, color=cols, alpha=0.40, edgecolor=cols, lw=1.0, label="40% Asym (Corrupted Subset)")
+for bs_, ba_, k in zip(b_ds, b_da, keys):
+    if k in ("ce", "ce_ls"):
+        bs_.set_alpha(1.0)
+        bs_.set_edgecolor("#111111")
+        bs_.set_linewidth(2.0 if k == "ce" else 1.5)
+        ba_.set_linewidth(1.5)
 axes[1].axhline(3.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[1].axhline(6.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
 axes[1].set_yticks(y_pos)
 axes[1].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.6)
+for t_lbl, k in zip(axes[1].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls"):
+        t_lbl.set_fontweight("bold")
 axes[1].invert_yaxis()
 max_dn = max(max(den_s40), max(den_a40), 10.0)
 for i_m, (vs, va) in enumerate(zip(den_s40, den_a40)):
@@ -11343,7 +11518,7 @@ plt.show()
 """,
         },
     ]
-    build_and_execute_notebook(ROOT / "notebooks" / "18 - label noise robustness.ipynb", cells)
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "18 - label noise robustness.ipynb", cells)
 
 
 if __name__ == "__main__":
