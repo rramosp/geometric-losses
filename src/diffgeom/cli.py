@@ -12,26 +12,56 @@ def build_notebooks_main() -> None:
     """Build and execute all (or selected) differential geometry notebooks."""
     parser = argparse.ArgumentParser(
         prog="diffgeom-build-notebooks",
-        description="Build and execute the 18 differential-geometry notebooks.",
+        description="Build and execute differential-geometry notebooks (CIFAR-100 1..18 or multimodal 1..6).",
+    )
+    parser.add_argument(
+        "--dataset",
+        default="cifar100",
+        choices=[
+            "cifar100",
+            "tabular_dionis",
+            "tabular_helena",
+            "timeseries_wisdm_usc",
+            "timeseries_satellite",
+            "all_multimodal",
+        ],
+        help="Target dataset suite (default: cifar100).",
     )
     parser.add_argument(
         "notebooks",
         nargs="*",
         type=int,
-        choices=list(range(1, 19)),
-        help="Optional subset of notebook numbers (1..18) to rebuild; defaults to all 18.",
+        help="Optional subset of notebook numbers (1..18 for cifar100; 1..6 for multimodal datasets).",
     )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[2]
-    script_path = repo_root / "scripts" / "build_all_notebooks.py"
-    if not script_path.exists():
-        raise FileNotFoundError(f"Could not locate {script_path}")
-
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    mod = runpy.run_path(str(script_path), run_name="diffgeom._notebook_builder")
-    targets = args.notebooks or list(range(1, 19))
-    for idx in targets:
-        mod[f"build_notebook_{idx:02d}"]()
+    if args.dataset == "cifar100":
+        script_path = repo_root / "scripts" / "build_all_notebooks.py"
+        if not script_path.exists():
+            raise FileNotFoundError(f"Could not locate {script_path}")
+        mod = runpy.run_path(str(script_path), run_name="diffgeom._notebook_builder")
+        targets = args.notebooks or list(range(1, 19))
+        for idx in targets:
+            if idx < 1 or idx > 18:
+                raise ValueError(f"CIFAR-100 notebook index must be in 1..18, got {idx}")
+            mod[f"build_notebook_{idx:02d}"]()
+    else:
+        script_path = repo_root / "scripts" / "build_multimodal_notebooks.py"
+        if not script_path.exists():
+            raise FileNotFoundError(f"Could not locate {script_path}")
+        mod = runpy.run_path(str(script_path), run_name="diffgeom._multimodal_notebook_builder")
+        targets = args.notebooks or [1, 2, 3, 4, 5, 6]
+        for idx in targets:
+            if idx < 1 or idx > 6:
+                raise ValueError(f"Multimodal notebook index must be in 1..6, got {idx}")
+        ds_list = (
+            ["tabular_dionis", "tabular_helena", "timeseries_wisdm_usc", "timeseries_satellite"]
+            if args.dataset == "all_multimodal"
+            else [args.dataset]
+        )
+        for ds in ds_list:
+            mod["build_dataset_notebooks"](ds, targets)

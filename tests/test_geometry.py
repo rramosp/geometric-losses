@@ -1045,3 +1045,119 @@ def test_label_noise_utilities_and_all_10_models() -> None:
         assert 0.0 <= res["final_noisy_mem"] <= 100.0
         assert 0.0 <= res["mid_detect"]["margin_auroc"] <= 1.0
 
+
+def test_multimodal_models_datasets_and_all_6_experiments(tmp_path) -> None:
+    import numpy as np
+
+    from diffgeom import (
+        DATASET_SPECS,
+        TABULAR_CORRUPTIONS,
+        TS_CORRUPTIONS,
+        apply_modality_corruption,
+        build_modality_model,
+        build_modality_synthetic_ood,
+        build_nested_multimodal_subsets,
+        run_single_mm_ablation,
+        run_single_mm_continual,
+        run_single_mm_fewshot,
+        run_single_mm_label_noise,
+        run_single_mm_rob_ood,
+    )
+
+    assert set(DATASET_SPECS.keys()) == {
+        "tabular_dionis",
+        "tabular_helena",
+        "timeseries_wisdm_usc",
+        "timeseries_satellite",
+    }
+    assert len(TABULAR_CORRUPTIONS) == 10
+    assert len(TS_CORRUPTIONS) == 10
+
+    # 1. All 3 smooth architectures expose .features(x), .head(h), .feat_dim with finite non-zero gradients
+    torch.manual_seed(0)
+    for arch, shape in (
+        ("tabular_resnet_plr_tiny", (12,)),
+        ("ts_1dcnn_tiny", (6, 32)),
+        ("ts_patchtst_tiny", (10, 24)),
+    ):
+        mdl = build_modality_model(arch, shape, out_dim=8, seed=7)
+        x_in = torch.randn(4, *shape, requires_grad=True)
+        h = mdl.features(x_in)
+        assert h.shape == (4, mdl.feat_dim)
+        z = mdl(x_in)
+        assert z.shape == (4, 8)
+        assert torch.allclose(z, mdl.head(h), atol=1e-5)
+        z.pow(2).sum().backward()
+        assert x_in.grad is not None and x_in.grad.norm().item() > 0.0
+
+    # 2. All tabular & time-series corruptions and synthetic OOD builders return finite tensors of exact shape
+    x_tab = torch.randn(16, 12)
+    for cn in TABULAR_CORRUPTIONS:
+        xp = apply_modality_corruption(x_tab, "tabular", cn, severity=3, seed=42)
+        assert xp.shape == x_tab.shape and torch.isfinite(xp).all()
+    ood_tab = build_modality_synthetic_ood(x_tab, "tabular", n_per_set=8, seed=42)
+    assert len(ood_tab) == 4 and all(v.shape == (8, 12) for v in ood_tab.values())
+
+    x_ts = torch.randn(16, 6, 32)
+    for cn in TS_CORRUPTIONS:
+        xp = apply_modality_corruption(x_ts, "timeseries", cn, severity=3, seed=42)
+        assert xp.shape == x_ts.shape and torch.isfinite(xp).all()
+    ood_ts = build_modality_synthetic_ood(x_ts, "timeseries", n_per_set=8, seed=42)
+    assert len(ood_ts) == 4 and all(v.shape == (8, 6, 32) for v in ood_ts.values())
+
+    # 3. Nested subsets work both for balanced counts and imbalanced percentages
+    y_bal = torch.arange(40) % 10
+    subs_bal = build_nested_multimodal_subsets(y_bal, [1, 2, 4], is_pct=False, seed=42)
+    assert set(subs_bal[1].tolist()).issubset(set(subs_bal[2].tolist()))
+    subs_pct = build_nested_multimodal_subsets(y_bal, [25, 50, 100], is_pct=True, seed=42)
+    assert set(subs_pct[25].tolist()).issubset(set(subs_pct[50].tolist()))
+
+    # 4. End-to-end 1-epoch smoke across ALL 6 experiment engines on synthetic timeseries_satellite bundle (20 cls, 10x24)
+    torch.manual_seed(1)
+    n_cls = 20
+    X_tr = torch.randn(120, 10, 24)
+    y_tr = torch.arange(120, dtype=torch.long) % n_cls
+    X_te = torch.randn(60, 10, 24)
+    y_te = torch.arange(60, dtype=torch.long) % n_cls
+    bundle = {
+        "X_train": X_tr,
+        "y_train": y_tr,
+        "X_test": X_te,
+        "y_test": y_te,
+        "fine_to_coarse": torch.arange(n_cls, dtype=torch.long) // 4,
+        "ood_real": {"near_fake": torch.randn(20, 10, 24)},
+        "transfer": {"ext_fake": (torch.randn(32, 10, 24), torch.arange(32) % 4, torch.randn(16, 10, 24), torch.arange(16) % 4)},
+    }
+
+    r_abl = run_single_mm_ablation("timeseries_satellite", "ce_bw_flat", 5, bundle, arch_override="ts_patchtst_tiny", epochs_override=1)
+    assert np.isfinite(r_abl["final_loss"]) and 0.0 <= r_abl["test_top1"] <= 100.0
+    # Verify double-backward (ce_gradpen) works cleanly on PatchTSTLite (no CPU flash-attention crash)
+    r_gp = run_single_mm_ablation("timeseries_satellite", "ce_gradpen", 5, bundle, arch_override="ts_patchtst_tiny", epochs_override=1)
+    assert np.isfinite(r_gp["final_loss"]) and 0.0 <= r_gp["test_top1"] <= 100.0
+
+    for cl_k in ("ce_ogd", "hybrid_gb_geom_ogd", "hybrid_bw_metric_kd", "hybrid_gb_tangent_kd"):
+        r_cl = run_single_mm_continual("timeseries_satellite", cl_k, bundle, arch_override="ts_patchtst_tiny", epochs_override=1)
+        assert len(r_cl["cil_matrix"]) == 5 and np.isfinite(r_cl["t1_metric_drift_curve"][-1])
+
+    r_rob = run_single_mm_rob_ood(
+        "timeseries_satellite",
+        "ce_gauss_beltrami",
+        bundle,
+        ckpt_path=tmp_path / "ckpt.pt",
+        adv_save_path=tmp_path / "adv.pt",
+        arch_override="ts_patchtst_tiny",
+        epochs_override=1,
+        n_adv=8,
+        n_corr=8,
+        pgd_steps=2,
+    )
+    assert r_rob["robust"]["mean_attack_grad_norm"] > 0.0
+    assert 0.0 <= r_rob["ood"]["best_mean_ood_auroc"] <= 1.0
+
+    r_fs = run_single_mm_fewshot("timeseries_satellite", "ce_bw_flat", bundle, arch_override="ts_patchtst_tiny", epochs_override=1, n_episodes=3)
+    assert "5w_1s" in r_fs["episodic"] and "ext_fake" in r_fs["transfer"]
+
+    r_ln = run_single_mm_label_noise("timeseries_satellite", "gce_bw_flat", "asym_40", bundle, arch_override="ts_patchtst_tiny", epochs_override=1)
+    assert np.isfinite(r_ln["final_loss"]) and 0.0 <= r_ln["final_test_top1"] <= 100.0
+
+
