@@ -1069,6 +1069,9 @@ def test_multimodal_models_datasets_and_all_6_experiments(tmp_path) -> None:
         "tabular_helena",
         "timeseries_wisdm_usc",
         "timeseries_satellite",
+        "imagery_organamnist",
+        "timeseries_insectsound",
+        "tabular_gas_drift",
     }
     assert len(TABULAR_CORRUPTIONS) == 10
     assert len(TS_CORRUPTIONS) == 10
@@ -1159,5 +1162,129 @@ def test_multimodal_models_datasets_and_all_6_experiments(tmp_path) -> None:
 
     r_ln = run_single_mm_label_noise("timeseries_satellite", "gce_bw_flat", "asym_40", bundle, arch_override="ts_patchtst_tiny", epochs_override=1)
     assert np.isfinite(r_ln["final_loss"]) and 0.0 <= r_ln["final_test_top1"] <= 100.0
+
+
+def test_wave2_imagery_and_regression_suite(tmp_path) -> None:
+    import numpy as np
+
+    from diffgeom import (
+        IMAGE_CORRUPTIONS,
+        REG_DATASET_SPECS,
+        apply_modality_corruption,
+        build_modality_model,
+        build_modality_synthetic_ood,
+        build_regression_manifold_anchors,
+        compute_reg_metrics,
+        inject_target_noise,
+        run_single_mm_continual,
+        run_single_reg_ablation,
+        run_single_reg_continual,
+        run_single_reg_fewshot,
+        run_single_reg_rob_ood,
+        run_single_reg_target_noise,
+    )
+
+    assert set(REG_DATASET_SPECS.keys()) == {
+        "reg_imagery_smallnorb",
+        "reg_ts_cmapss",
+        "reg_tabular_superconduct",
+    }
+    assert len(IMAGE_CORRUPTIONS) == 10
+
+    # 1. Smooth SimpleImage2DCNN (1ch & 2ch stereo) + imagery corruptions & OOD
+    torch.manual_seed(0)
+    for ch in (1, 2):
+        mdl = build_modality_model("image_2dcnn_tiny", (ch, 28, 28), out_dim=11, seed=7)
+        x_in = torch.randn(4, ch, 28, 28, requires_grad=True)
+        h = mdl.features(x_in)
+        assert h.shape == (4, mdl.feat_dim)
+        z = mdl(x_in)
+        assert z.shape == (4, 11) and torch.allclose(z, mdl.head(h), atol=1e-5)
+        z.pow(2).sum().backward()
+        assert x_in.grad is not None and x_in.grad.norm().item() > 0.0
+
+    x_im = torch.randn(12, 2, 28, 28)
+    for cn in IMAGE_CORRUPTIONS:
+        xp = apply_modality_corruption(x_im, "imagery", cn, severity=3, seed=42)
+        assert xp.shape == x_im.shape and torch.isfinite(xp).all()
+    ood_im = build_modality_synthetic_ood(x_im, "imagery", n_per_set=8, seed=42)
+    assert len(ood_im) == 4 and all(v.shape == (8, 2, 28, 28) for v in ood_im.values())
+
+    # 2. Uneven Split CL (11 classes across 5 tasks on imagery_organamnist)
+    X_11 = torch.randn(55, 1, 28, 28)
+    y_11 = torch.arange(55, dtype=torch.long) % 11
+    b_11 = {"X_train": X_11, "y_train": y_11, "X_test": X_11[:33], "y_test": y_11[:33]}
+    r_cl11 = run_single_mm_continual("imagery_organamnist", "hybrid_bw_metric_kd", b_11, arch_override="image_2dcnn_tiny", epochs_override=1)
+    assert len(r_cl11["cil_matrix"]) == 5 and np.isfinite(r_cl11["t1_metric_drift_curve"][-1])
+
+    # 3. Continuous target-manifold SPD anchors are strictly symmetric positive definite (scalar & S^2)
+    for tdim, sph in ((1, False), (3, True)):
+        man = build_regression_manifold_anchors(tdim, sph)
+        bw = man["bw_anchors"]  # (M, K, 2, 2)
+        det = bw[..., 0, 0] * bw[..., 1, 1] - bw[..., 0, 1] * bw[..., 1, 0]
+        assert torch.allclose(bw, bw.transpose(-1, -2), atol=1e-6)
+        assert (det > 0.0).all() and (bw[..., 0, 0] > 0.0).all()
+        if sph:
+            assert torch.allclose(man["anchors"].norm(dim=-1), torch.ones(man["anchors"].shape[0]), atol=1e-5)
+
+    # 4. Target noise injector (scalar heavy/asym & spherical)
+    y_sc = torch.randn(200, 1)
+    yn_h, is_c = inject_target_noise(y_sc, "heavy", 0.30, is_spherical=False, seed=7)
+    assert 0.15 < float((~is_c).float().mean().item()) < 0.45 and torch.allclose(yn_h[is_c], y_sc[is_c])
+    y_sp = torch.nn.functional.normalize(torch.randn(100, 3), p=2, dim=-1)
+    yn_s, _ = inject_target_noise(y_sp, "asym", 0.30, is_spherical=True, seed=7)
+    assert torch.allclose(yn_s.norm(dim=-1), torch.ones(100), atol=1e-5)
+    assert compute_reg_metrics(y_sp, y_sp, is_spherical=True)["ang_err_deg"] < 1e-3
+
+    # 5. End-to-end 1-epoch smoke across ALL 6 regression suites on synthetic scalar (tabular) + spherical (imagery)
+    torch.manual_seed(2)
+    X_tr = torch.randn(96, 16)
+    y_tr = torch.randn(96, 1) * 10.0 + 30.0
+    X_te = torch.randn(48, 16)
+    y_te = torch.randn(48, 1) * 10.0 + 30.0
+    reg_bundle = {
+        "X_train": X_tr,
+        "y_train": y_tr,
+        "X_test": X_te,
+        "y_test": y_te,
+        "y_mean": y_tr.mean(dim=0),
+        "y_std": y_tr.std(dim=0) + 1e-6,
+        "cl_domains": [{"name": f"D{i}", "X_train": X_tr[:32], "y_train": y_tr[:32], "X_test": X_te[:16], "y_test": y_te[:16]} for i in range(3)],
+        "ood_real": {"near_fake": torch.randn(20, 16)},
+        "fewshot_base": (X_tr, y_tr, X_te, y_te),
+        "transfer": {"Unseen T0": (X_tr[:40], y_tr[:40], X_te[:24], y_te[:24])},
+    }
+    for mk in ("mse", "gnll", "bw_reg", "bw_combo5n_reg", "plucker_reg", "mse_bw_flat", "mse_gauss_beltrami", "hgb_tree"):
+        r_a = run_single_reg_ablation("reg_tabular_superconduct", mk, 100, reg_bundle, arch_override="tabular_resnet_plr_tiny", epochs_override=1)
+        assert np.isfinite(r_a["test_rmse"])
+
+    for ck in ("mse_seq", "bw_local", "mse_ewc", "mse_ogd", "hyb_gb_geom_cl", "hyb_bw_metric_kd", "hyb_gb_tangent_kd"):
+        r_c = run_single_reg_continual("reg_tabular_superconduct", ck, reg_bundle, arch_override="tabular_resnet_plr_tiny", epochs_override=1)
+        assert len(r_c["rmse_matrix"]) == 3 and np.isfinite(r_c["final_avg_rmse"])
+
+    for rk in ("mse_gradpen", "bw_combo5n_reg", "mse_bw_flat", "mse_gauss_beltrami"):
+        r_r = run_single_reg_rob_ood(
+            "reg_tabular_superconduct", rk, reg_bundle,
+            ckpt_path=tmp_path / f"{rk}.pt", adv_save_path=tmp_path / f"{rk}_adv.pt",
+            arch_override="tabular_resnet_plr_tiny", epochs_override=1, n_adv=8, n_corr=8, pgd_steps=2,
+        )
+        assert r_r["robust"]["mean_attack_grad_norm"] > 0.0
+        assert 0.0 <= r_r["ood"]["best_mean_ood_auroc"] <= 1.0
+
+    r_f = run_single_reg_fewshot("reg_tabular_superconduct", "mse_bw_flat", reg_bundle, arch_override="tabular_resnet_plr_tiny", epochs_override=1)
+    assert "Unseen T0" in r_f["transfer"] and np.isfinite(r_f["transfer"]["Unseen T0"]["shot50_dual_rmse"])
+
+    r_tn = run_single_reg_target_noise("reg_tabular_superconduct", "huber_bw_flat", "heavy_40", reg_bundle, arch_override="tabular_resnet_plr_tiny", epochs_override=2)
+    assert np.isfinite(r_tn["final_test_rmse"]) and 0.0 <= r_tn["mid_detect_auroc"] <= 1.0
+
+    # SmallNORB stereo 2D-CNN smoke check (elevation degrees)
+    X_sp = torch.randn(48, 2, 32, 32)
+    y_el = torch.rand(48, 1) * 40.0 + 30.0
+    sp_bundle = {
+        "X_train": X_sp, "y_train": y_el, "X_test": X_sp[:16], "y_test": y_el[:16],
+        "y_mean": torch.tensor([50.0]), "y_std": torch.tensor([13.0]),
+    }
+    r_sp = run_single_reg_ablation("reg_imagery_smallnorb", "bw_combo5n_reg", 100, sp_bundle, arch_override="image_2dcnn_tiny", epochs_override=1)
+    assert np.isfinite(r_sp["test_rmse"]) and r_sp["test_rmse"] >= 0.0
 
 
