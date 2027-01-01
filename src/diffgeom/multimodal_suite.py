@@ -37,6 +37,8 @@ from .data_ablation import (
 )
 from .datasets_multimodal import (
     DATASET_SPECS,
+    IMAGE_CORRUPTION_GROUPS,
+    IMAGE_CORRUPTIONS,
     TABULAR_CORRUPTION_GROUPS,
     TABULAR_CORRUPTIONS,
     TS_CORRUPTION_GROUPS,
@@ -146,26 +148,38 @@ MM_CL_BY_KEY = {s.key: s for s in MM_CL_SPECS}
 # Calibrated input-gradient penalty and 5N flatness scales per smooth architecture
 # (keeps init regularizer terms in the ~0.2-0.5 balanced ratio of CIFAR-100 SimpleCifarCNN)
 _GRADPEN_LAMBDA_BY_ARCH: dict[str, float] = {
+    "image_2dcnn": 1.00,
+    "image_2dcnn_tiny": 1.00,
     "tabular_resnet_plr": 0.08,
     "tabular_resnet_plr_tiny": 0.08,
     "ts_1dcnn": 0.50,
     "ts_1dcnn_tiny": 0.50,
+    "ts_1dcnn_long": 0.50,
+    "ts_1dcnn_long_tiny": 0.50,
     "ts_patchtst": 0.20,
     "ts_patchtst_tiny": 0.20,
 }
 _HYBRID_FLAT_WEIGHT_BY_ARCH: dict[str, float] = {
+    "image_2dcnn": 0.05,
+    "image_2dcnn_tiny": 0.05,
     "tabular_resnet_plr": 0.003,
     "tabular_resnet_plr_tiny": 0.003,
     "ts_1dcnn": 0.004,
     "ts_1dcnn_tiny": 0.004,
+    "ts_1dcnn_long": 0.005,
+    "ts_1dcnn_long_tiny": 0.005,
     "ts_patchtst": 0.015,
     "ts_patchtst_tiny": 0.015,
 }
 _COMBO5N_FLAT_WEIGHT_BY_ARCH: dict[str, float] = {
+    "image_2dcnn": 0.50,
+    "image_2dcnn_tiny": 0.50,
     "tabular_resnet_plr": 0.08,
     "tabular_resnet_plr_tiny": 0.08,
     "ts_1dcnn": 0.10,
     "ts_1dcnn_tiny": 0.10,
+    "ts_1dcnn_long": 0.12,
+    "ts_1dcnn_long_tiny": 0.12,
     "ts_patchtst": 0.35,
     "ts_patchtst_tiny": 0.35,
 }
@@ -679,17 +693,34 @@ def run_single_mm_continual(
     X_te, y_te_raw = bundle["X_test"], bundle["y_test"]
     n_classes = int(y_tr_raw.max().item()) + 1
     n_tasks = spec.n_cl_tasks
-    cls_per_task = n_classes // n_tasks
     epochs_per_task = spec.cl_epochs_per_task if epochs_override is None else int(epochs_override)
     exemplars_per_class = 5 if n_classes >= 50 else 15
 
-    _, inv_map = build_split_cifar100_tasks(n_classes=n_classes, n_tasks=n_tasks, seed=task_seed)
+    # Build contiguous task class bounds (handles both divisible and non-divisible n_classes, e.g. 11 / 5)
+    if n_classes % n_tasks == 0:
+        _, inv_map = build_split_cifar100_tasks(n_classes=n_classes, n_tasks=n_tasks, seed=task_seed)
+        c_per = n_classes // n_tasks
+        task_bounds = [(t * c_per, (t + 1) * c_per) for t in range(n_tasks)]
+    else:
+        rng_t = np.random.RandomState(task_seed)
+        perm_c = rng_t.permutation(n_classes).tolist()
+        inv_map = [0] * n_classes
+        for new_i, orig_c in enumerate(perm_c):
+            inv_map[orig_c] = new_i
+        base_sz, rem = divmod(n_classes, n_tasks)
+        task_bounds = []
+        cur_c = 0
+        for t in range(n_tasks):
+            sz = base_sz + (1 if t >= n_tasks - rem else 0)
+            task_bounds.append((cur_c, cur_c + sz))
+            cur_c += sz
     inv_t = torch.as_tensor(inv_map, dtype=torch.long)
     y_tr = inv_t[y_tr_raw]
     y_te = inv_t[y_te_raw]
 
     # Build canonical 2D slice strictly on Task 1 training data (zero future-task leakage!)
-    t1_mask = y_tr < cls_per_task
+    t1_hi = task_bounds[0][1]
+    t1_mask = y_tr < t1_hi
     frame_2d, pca_b = _make_frame_and_pca(X_tr[t1_mask], need_pca=(method_key in ("hybrid_gb_geom_ogd", "hybrid_bw_metric_kd", "hybrid_gb_tangent_kd")))
     protos = build_all_prototypes(n_classes=n_classes, dtype=X_tr.dtype)
 
@@ -702,7 +733,7 @@ def run_single_mm_continual(
     etf_protos = build_simplex_etf_prototypes(n_classes=n_classes, feat_dim=feat_dim, seed=0, dtype=X_tr.dtype) if method_key == "etf_ce_masked" else None
 
     # Task-1 mechanistic drift probe subset
-    t1_te_idx = torch.nonzero(y_te < cls_per_task, as_tuple=False).squeeze(-1)[: min(400, int((y_te < cls_per_task).sum().item()))]
+    t1_te_idx = torch.nonzero(y_te < t1_hi, as_tuple=False).squeeze(-1)[: min(400, int((y_te < t1_hi).sum().item()))]
     X_t1_probe = X_te[t1_te_idx]
     ref_h1: torch.Tensor | None = None
     ref_g1: torch.Tensor | None = None
@@ -743,7 +774,7 @@ def run_single_mm_continual(
     t0 = time.perf_counter()
 
     for t in range(n_tasks):
-        lo_c, hi_c = t * cls_per_task, (t + 1) * cls_per_task
+        lo_c, hi_c = task_bounds[t]
         m_tr = (y_tr >= lo_c) & (y_tr < hi_c)
         Xt, yt = X_tr[m_tr], y_tr[m_tr]
         opt = torch.optim.AdamW(model.parameters(), lr=spec.lr, weight_decay=1e-4)
@@ -927,10 +958,11 @@ def run_single_mm_continual(
         y_seen = y_te[seen_m]
         auroc_curve.append(_eval_cls_metrics(sc_seen, y_seen)["margin_auroc"])
         for tau in range(t + 1):
-            m_tau = (y_te >= tau * cls_per_task) & (y_te < (tau + 1) * cls_per_task)
+            t_lo, t_hi = task_bounds[tau]
+            m_tau = (y_te >= t_lo) & (y_te < t_hi)
             y_tau = y_te[m_tau]
             cil_mat[t, tau] = float((sc_te[m_tau, :hi_c].argmax(-1) == y_tau).float().mean().item() * 100.0)
-            til_mat[t, tau] = float((sc_te[m_tau, tau * cls_per_task : (tau + 1) * cls_per_task].argmax(-1) == (y_tau - tau * cls_per_task)).float().mean().item() * 100.0)
+            til_mat[t, tau] = float((sc_te[m_tau, t_lo:t_hi].argmax(-1) == (y_tau - t_lo)).float().mean().item() * 100.0)
 
         # Mechanistic Task-1 backbone feature cosine & d_BW drift
         with torch.no_grad():
@@ -1201,8 +1233,12 @@ def run_single_mm_rob_ood(
         l2_pgd.append(ap)
 
     # 3. Domain-native 10 x 5 Common Corruptions
-    corr_names = TABULAR_CORRUPTIONS if spec.modality == "tabular" else TS_CORRUPTIONS
-    corr_groups = TABULAR_CORRUPTION_GROUPS if spec.modality == "tabular" else TS_CORRUPTION_GROUPS
+    if spec.modality == "tabular":
+        corr_names, corr_groups = TABULAR_CORRUPTIONS, TABULAR_CORRUPTION_GROUPS
+    elif spec.modality == "imagery":
+        corr_names, corr_groups = IMAGE_CORRUPTIONS, IMAGE_CORRUPTION_GROUPS
+    else:
+        corr_names, corr_groups = TS_CORRUPTIONS, TS_CORRUPTION_GROUPS
     sc_cl_c = _batched_scores(method_key, model, X_c, frame_2d, protos)
     clean_corr_acc = float((sc_cl_c.argmax(-1) == y_c.cpu()).float().mean().item() * 100.0)
     corruptions: dict[str, list[float]] = {}
@@ -1412,10 +1448,11 @@ def run_single_mm_fewshot(
 
     f_ep = _extract_dual_features_mm(method_key, model, Xn_ep, frame_2d, n_base=n_base)
     f_ret = _extract_dual_features_mm(method_key, model, Xn_te[: min(2000, Xn_te.shape[0])], frame_2d, n_base=n_base)
+    n_way = min(5, n_novel)
     ep_specs = (
-        ((5, 1, 15), (5, 5, 15), (5, 10, 15), (min(n_novel, 20), 5, 15))
+        ((n_way, 1, 15), (n_way, 5, 15), (n_way, 10, 15), (min(n_novel, 20), 5, 15))
         if n_novel >= 6
-        else ((5, 1, 15), (5, 5, 15), (5, 10, 15), (5, 20, 15))
+        else ((n_way, 1, 15), (n_way, 5, 15), (n_way, 10, 15), (n_way, 20, 15))
     )
     episodic = evaluate_episodic_fewshot(f_ep, yn_ep, episodes=ep_specs, n_episodes=n_episodes, seed=split_seed)
     retrieval = evaluate_retrieval_and_manifold_quality(f_ret, yn_te[: min(2000, Xn_te.shape[0])])
