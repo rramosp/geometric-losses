@@ -14,24 +14,31 @@ def build_notebooks_main() -> None:
         prog="diffgeom-build-notebooks",
         description="Build and execute differential-geometry notebooks (CIFAR-100 1..18 or multimodal 1..6).",
     )
+    mm_keys = [
+        "tabular_dionis",
+        "tabular_helena",
+        "timeseries_wisdm_usc",
+        "timeseries_satellite",
+        "imagery_organamnist",
+        "timeseries_insectsound",
+        "tabular_gas_drift",
+    ]
+    reg_keys = [
+        "reg_imagery_smallnorb",
+        "reg_ts_cmapss",
+        "reg_tabular_superconduct",
+    ]
     parser.add_argument(
         "--dataset",
         default="cifar100",
-        choices=[
-            "cifar100",
-            "tabular_dionis",
-            "tabular_helena",
-            "timeseries_wisdm_usc",
-            "timeseries_satellite",
-            "all_multimodal",
-        ],
+        choices=["cifar100", *mm_keys, *reg_keys, "all_multimodal", "all_regression"],
         help="Target dataset suite (default: cifar100).",
     )
     parser.add_argument(
         "notebooks",
         nargs="*",
         type=int,
-        help="Optional subset of notebook numbers (1..18 for cifar100; 1..6 for multimodal datasets).",
+        help="Optional subset of notebook numbers (1..18 for cifar100; 1..6 for multimodal/regression datasets).",
     )
     args = parser.parse_args()
 
@@ -49,6 +56,18 @@ def build_notebooks_main() -> None:
             if idx < 1 or idx > 18:
                 raise ValueError(f"CIFAR-100 notebook index must be in 1..18, got {idx}")
             mod[f"build_notebook_{idx:02d}"]()
+    elif args.dataset == "all_regression" or args.dataset in reg_keys:
+        script_path = repo_root / "scripts" / "build_regression_notebooks.py"
+        if not script_path.exists():
+            raise FileNotFoundError(f"Could not locate {script_path}")
+        mod = runpy.run_path(str(script_path), run_name="diffgeom._regression_notebook_builder")
+        targets = args.notebooks or [1, 2, 3, 4, 5, 6]
+        for idx in targets:
+            if idx < 1 or idx > 6:
+                raise ValueError(f"Regression notebook index must be in 1..6, got {idx}")
+        ds_list = reg_keys if args.dataset == "all_regression" else [args.dataset]
+        for ds in ds_list:
+            mod["build_reg_dataset_notebooks"](ds, targets)
     else:
         script_path = repo_root / "scripts" / "build_multimodal_notebooks.py"
         if not script_path.exists():
@@ -58,10 +77,6 @@ def build_notebooks_main() -> None:
         for idx in targets:
             if idx < 1 or idx > 6:
                 raise ValueError(f"Multimodal notebook index must be in 1..6, got {idx}")
-        ds_list = (
-            ["tabular_dionis", "tabular_helena", "timeseries_wisdm_usc", "timeseries_satellite"]
-            if args.dataset == "all_multimodal"
-            else [args.dataset]
-        )
+        ds_list = mm_keys if args.dataset == "all_multimodal" else [args.dataset]
         for ds in ds_list:
             mod["build_dataset_notebooks"](ds, targets)
