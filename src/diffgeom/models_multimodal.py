@@ -378,7 +378,7 @@ def build_modality_model(
         return SimpleTimeSeries1DCNN(in_channels=in_ch, out_dim=out_dim, channels=(8, 16, 16), num_groups=4, stem_stride=2, seed=seed, dtype=dtype)
     if arch == "ts_patchtst":
         in_ch, seq_len = int(input_shape[0]), int(input_shape[1])
-        ps = 4 if seq_len >= 64 else (3 if seq_len % 3 == 0 else 2)
+        ps = 10 if seq_len >= 200 else (4 if seq_len >= 64 else (3 if seq_len % 3 == 0 else 2))
         return PatchTSTLite(in_channels=in_ch, seq_len=seq_len, out_dim=out_dim, patch_size=ps, d_model=96, n_heads=4, n_layers=3, seed=seed, dtype=dtype)
     if arch == "ts_patchtst_tiny":
         in_ch, seq_len = int(input_shape[0]), int(input_shape[1])

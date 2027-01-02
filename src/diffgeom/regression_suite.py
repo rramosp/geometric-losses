@@ -181,6 +181,8 @@ _REG_GRADPEN_LAMBDA: dict[str, float] = {
     "ts_patchtst_tiny": 0.15,
     "ts_1dcnn": 0.30,
     "ts_1dcnn_tiny": 0.30,
+    "ts_1dcnn_long": 0.30,
+    "ts_1dcnn_long_tiny": 0.30,
 }
 _REG_HYBRID_FLAT_WEIGHT: dict[str, float] = {
     "image_2dcnn": 0.03,
@@ -192,6 +194,8 @@ _REG_HYBRID_FLAT_WEIGHT: dict[str, float] = {
     "ts_patchtst_tiny": 0.015,
     "ts_1dcnn": 0.003,
     "ts_1dcnn_tiny": 0.003,
+    "ts_1dcnn_long": 0.004,
+    "ts_1dcnn_long_tiny": 0.004,
 }
 _REG_COMBO5N_FLAT_WEIGHT: dict[str, float] = {
     "image_2dcnn": 0.25,
@@ -203,6 +207,8 @@ _REG_COMBO5N_FLAT_WEIGHT: dict[str, float] = {
     "ts_patchtst_tiny": 0.20,
     "ts_1dcnn": 0.06,
     "ts_1dcnn_tiny": 0.06,
+    "ts_1dcnn_long": 0.08,
+    "ts_1dcnn_long_tiny": 0.08,
 }
 
 REG_LINF_EPSILONS: tuple[float, ...] = (0.0, 0.05, 0.10, 0.20, 0.35)
@@ -239,6 +245,44 @@ def _plucker_bivector_from_J(J: torch.Tensor) -> torch.Tensor:
     return biv / torch.clamp(biv.norm(dim=-1, keepdim=True), min=1e-8)
 
 
+def _s1_closed_bw_loop(
+    u: torch.Tensor,
+    harm: torch.Tensor,
+    phase: torch.Tensor,
+    alpha: torch.Tensor,
+) -> torch.Tensor:
+    """Exact C^infty, SO(2)-equivariant closed geodesic loop S^1 -> (Sym^+_2)^K with det G_k(theta) = 1.
+
+    Uses exact Chebyshev trigonometric polynomials of u = (cos theta, sin theta) in S^1 so there is
+    zero atan2 branch-cut discontinuity at 0 deg == 360 deg:
+      G_k(theta) = cosh(alpha_k) I_2 + sinh(alpha_k) [[cos(m_k*theta + phi_k), sin(...)], [sin(...), -cos(...)]].
+    """
+    u_n = F.normalize(u, p=2, dim=-1)
+    c1 = u_n[..., 0:1]
+    s1 = u_n[..., 1:2]
+    c2 = c1 * c1 - s1 * s1
+    s2 = 2.0 * c1 * s1
+    c3 = 4.0 * c1 * c1 * c1 - 3.0 * c1
+    s3 = 3.0 * s1 - 4.0 * s1 * s1 * s1
+    c_all = torch.cat([c1, c2, c3], dim=-1)
+    s_all = torch.cat([s1, s2, s3], dim=-1)
+    h_idx = (harm.to(device=u.device) - 1).long()
+    cm = c_all[..., h_idx]
+    sm = s_all[..., h_idx]
+    cp = torch.cos(phase.to(device=u.device, dtype=u.dtype))
+    sp = torch.sin(phase.to(device=u.device, dtype=u.dtype))
+    c_tot = cm * cp - sm * sp
+    s_tot = sm * cp + cm * sp
+    ch = torch.cosh(alpha.to(device=u.device, dtype=u.dtype))
+    sh = torch.sinh(alpha.to(device=u.device, dtype=u.dtype))
+    g00 = ch + sh * c_tot
+    g01 = sh * s_tot
+    g11 = ch - sh * c_tot
+    row0 = torch.stack([g00, g01], dim=-1)
+    row1 = torch.stack([g01, g11], dim=-1)
+    return torch.stack([row0, row1], dim=-2)
+
+
 def build_regression_manifold_anchors(
     target_dim: int,
     is_spherical: bool,
@@ -247,7 +291,14 @@ def build_regression_manifold_anchors(
     seed: int = 17,
 ) -> dict[str, torch.Tensor]:
     """Build smooth continuous target anchor grid U and injective SPD/Plucker/Grassmann/Beltrami manifold curves."""
-    if is_spherical and target_dim == 3:
+    is_s1 = bool(is_spherical and target_dim == 2)
+    if is_s1:
+        # Exact 72-point uniform circle S^1 (every 5 deg) with SO(2)-equivariant closed SPD loop
+        n_s1 = 72
+        theta = torch.linspace(0.0, 2.0 * math.pi, n_s1 + 1, dtype=torch.float64)[:-1]
+        anchors = torch.stack([torch.cos(theta), torch.sin(theta)], dim=-1).to(dtype=dtype)
+        sigma_u = 0.24
+    elif is_spherical and target_dim == 3:
         # Fibonacci lattice spanning upper SmallNORB camera hemisphere z in [sin(20 deg), sin(80 deg)]
         idx = torch.arange(n_anchors, dtype=torch.float64) + 0.5
         z_lo, z_hi = math.sin(math.radians(20.0)), math.sin(math.radians(80.0))
@@ -267,19 +318,33 @@ def build_regression_manifold_anchors(
             sigma_u = 0.45
 
     gen = torch.Generator().manual_seed(seed)
-    # 1) Bures-Wasserstein SPD curve: u -> (K, 2, 2) SPD via Fourier basis + analytic sym2_exp
-    n_freq_bw = (3 * REG_BW_FIBERS) // 2
-    w_bw = torch.randn((target_dim, n_freq_bw), generator=gen, dtype=dtype) * 0.85
-    b_bw = torch.rand((n_freq_bw,), generator=gen, dtype=dtype) * (2.0 * math.pi)
+    # 1) Bures-Wasserstein SPD curve: exact closed SO(2)-equivariant loop on S^1 or Fourier Sym^+_2 curve on R^d / S^2
+    if is_s1:
+        harm_list = [1] * 32 + [2] * 20 + [3] * (REG_BW_FIBERS - 52)
+        s1_harm = torch.tensor(harm_list, dtype=torch.long)
+        s1_phase = torch.linspace(0.0, 2.0 * math.pi, REG_BW_FIBERS + 1, dtype=dtype)[:-1]
+        s1_alpha = torch.tensor([0.85 if m == 1 else (0.70 if m == 2 else 0.55) for m in harm_list], dtype=dtype)
+        w_bw = torch.zeros((target_dim, 1), dtype=dtype)
+        b_bw = torch.zeros((1,), dtype=dtype)
 
-    def _u_to_bw(u: torch.Tensor) -> torch.Tensor:
-        proj = u @ w_bw + b_bw  # (..., n_freq_bw)
-        feat = torch.cat([torch.cos(proj), torch.sin(proj)], dim=-1)  # (..., 3*K)
-        abc = feat.reshape(*u.shape[:-1], REG_BW_FIBERS, 3) * 0.65
-        return _sym2_exp_analytic(abc[..., 0], abc[..., 1], abc[..., 2])
+        def _u_to_bw(u: torch.Tensor) -> torch.Tensor:
+            return _s1_closed_bw_loop(u, s1_harm, s1_phase, s1_alpha)
+    else:
+        s1_harm = torch.zeros((0,), dtype=torch.long)
+        s1_phase = torch.zeros((0,), dtype=dtype)
+        s1_alpha = torch.zeros((0,), dtype=dtype)
+        n_freq_bw = (3 * REG_BW_FIBERS) // 2
+        w_bw = torch.randn((target_dim, n_freq_bw), generator=gen, dtype=dtype) * 0.85
+        b_bw = torch.rand((n_freq_bw,), generator=gen, dtype=dtype) * (2.0 * math.pi)
 
-    # 2) Plucker & Grassmann curve in Gr(2, D=16) via smooth Fourier 2-frames
-    w_gr = torch.randn((target_dim, REG_GRASS_DIM * 2), generator=gen, dtype=dtype) * 0.85
+        def _u_to_bw(u: torch.Tensor) -> torch.Tensor:
+            proj = u @ w_bw + b_bw  # (..., n_freq_bw)
+            feat = torch.cat([torch.cos(proj), torch.sin(proj)], dim=-1)  # (..., 3*K)
+            abc = feat.reshape(*u.shape[:-1], REG_BW_FIBERS, 3) * 0.65
+            return _sym2_exp_analytic(abc[..., 0], abc[..., 1], abc[..., 2])
+
+    # 2) Plucker & Grassmann curve in Gr(2, D=16) via smooth Fourier 2-frames (automatically 2pi-periodic on S^1)
+    w_gr = torch.randn((target_dim, REG_GRASS_DIM * 2), generator=gen, dtype=dtype) * (1.15 if is_s1 else 0.85)
     b_gr = torch.rand((REG_GRASS_DIM * 2,), generator=gen, dtype=dtype) * (2.0 * math.pi)
 
     def _u_to_frame2(u: torch.Tensor) -> torch.Tensor:
@@ -293,8 +358,8 @@ def build_regression_manifold_anchors(
         e2 = r2 / torch.clamp(r2.norm(dim=-1, keepdim=True), min=1e-8)
         return torch.stack([e1, e2], dim=-1)
 
-    # 3) Beltrami Poincare-disk curve (16 fibers in D)
-    w_be = torch.randn((target_dim, REG_BELT_FIBERS), generator=gen, dtype=dtype) * 0.90
+    # 3) Beltrami Poincare-disk curve (16 fibers in D; automatically 2pi-periodic on S^1)
+    w_be = torch.randn((target_dim, REG_BELT_FIBERS), generator=gen, dtype=dtype) * (1.15 if is_s1 else 0.90)
     b_be = torch.rand((REG_BELT_FIBERS,), generator=gen, dtype=dtype) * (2.0 * math.pi)
 
     def _u_to_belt(u: torch.Tensor) -> torch.Tensor:
@@ -305,6 +370,10 @@ def build_regression_manifold_anchors(
     return {
         "anchors": anchors,
         "sigma_u": torch.tensor(sigma_u, dtype=dtype),
+        "is_s1": torch.tensor(1 if is_s1 else 0, dtype=torch.long),
+        "s1_harm": s1_harm,
+        "s1_phase": s1_phase,
+        "s1_alpha": s1_alpha,
         "bw_anchors": _u_to_bw(anchors),                 # (M, K, 2, 2)
         "grass_anchors": frames_a,                       # (M, 16, 2)
         "plucker_anchors": _plucker_bivector_from_J(frames_a),  # (M, 120)
@@ -319,6 +388,8 @@ def build_regression_manifold_anchors(
 
 
 def _targets_to_bw_spd(u: torch.Tensor, man: dict[str, torch.Tensor]) -> torch.Tensor:
+    if int(man.get("is_s1", torch.tensor(0)).item()) == 1:
+        return _s1_closed_bw_loop(u, man["s1_harm"], man["s1_phase"], man["s1_alpha"])
     proj = u @ man["w_bw"].to(u.device, u.dtype) + man["b_bw"].to(u.device, u.dtype)
     feat = torch.cat([torch.cos(proj), torch.sin(proj)], dim=-1)
     abc = feat.reshape(*u.shape[:-1], REG_BW_FIBERS, 3) * 0.65
@@ -590,31 +661,24 @@ def _compute_reg_loss(
     eye2 = torch.eye(2, dtype=xb.dtype, device=xb.device)
 
     if method_key in ("mse", "mse_seq", "mse_ewc", "mse_ogd", "mse_er", "mse_derpp"):
-        z = model(xb)
-        yp = F.normalize(z, p=2, dim=-1) if is_spherical else z
-        return F.mse_loss(yp, yb_norm)
+        return F.mse_loss(model(xb), yb_norm)
 
     if method_key in ("huber", "huber_seq"):
-        z = model(xb)
-        yp = F.normalize(z, p=2, dim=-1) if is_spherical else z
-        return F.smooth_l1_loss(yp, yb_norm, beta=0.8)
+        return F.smooth_l1_loss(model(xb), yb_norm, beta=0.8)
 
     if method_key == "mae":
-        z = model(xb)
-        yp = F.normalize(z, p=2, dim=-1) if is_spherical else z
-        return F.l1_loss(yp, yb_norm)
+        return F.l1_loss(model(xb), yb_norm)
 
     if method_key == "gnll":
         z = model(xb)
-        mu = F.normalize(z[:, :target_dim], p=2, dim=-1) if is_spherical else z[:, :target_dim]
+        mu = z[:, :target_dim]
         log_var = torch.clamp(z[:, target_dim:], -6.0, 4.0)
         nll = 0.5 * (torch.exp(-log_var) * (yb_norm - mu).pow(2) + log_var).mean()
         return nll + 0.1 * F.mse_loss(mu, yb_norm)
 
     if method_key == "mse_gradpen":
         xr = xb.detach().clone().requires_grad_(True)
-        z = model(xr)
-        yp = F.normalize(z, p=2, dim=-1) if is_spherical else z
+        yp = model(xr)
         l_mse = F.mse_loss(yp, yb_norm)
         # Input-Jacobian smoothness penalty via Rademacher probe (works cleanly for both d_y=1 and d_y=3)
         v = torch.randn_like(yp)
@@ -694,7 +758,7 @@ def _compute_reg_loss(
         h_f = 2e-2
         Z5 = model(torch.cat([xb, xb + h_f * qd[0], xb - h_f * qd[0], xb + h_f * qd[1], xb - h_f * qd[1]], dim=0)).reshape(5, nb, -1)
         z0, zp1, zm1, zp2, zm2 = Z5[0], Z5[1], Z5[2], Z5[3], Z5[4]
-        yp = F.normalize(z0[:, :target_dim], p=2, dim=-1) if is_spherical else z0[:, :target_dim]
+        yp = z0[:, :target_dim]
         l_main = F.smooth_l1_loss(yp, yb_norm, beta=0.8) if method_key == "huber_bw_flat" else F.mse_loss(yp, yb_norm)
 
         J_aux = torch.stack([(zp1[:, target_dim:] - zm1[:, target_dim:]) / (2.0 * h_f), (zp2[:, target_dim:] - zm2[:, target_dim:]) / (2.0 * h_f)], dim=-1)
@@ -717,7 +781,7 @@ def _compute_reg_loss(
         qd = q_cur.to(dtype=xb.dtype, device=xb.device).T.reshape(2, *xb.shape[1:])
         h = 1e-3
         Z3 = model(torch.cat([xb, xb + h * qd[0], xb + h * qd[1]], dim=0)).reshape(3, nb, -1)
-        yp = F.normalize(Z3[0, :, :target_dim], p=2, dim=-1) if is_spherical else Z3[0, :, :target_dim]
+        yp = Z3[0, :, :target_dim]
         l_main = F.smooth_l1_loss(yp, yb_norm, beta=0.8) if method_key == "huber_gauss_beltrami" else F.mse_loss(yp, yb_norm)
 
         J_aux = torch.stack([(Z3[1, :, target_dim:] - Z3[0, :, target_dim:]) / h, (Z3[2, :, target_dim:] - Z3[0, :, target_dim:]) / h], dim=-1)
@@ -1622,13 +1686,16 @@ def inject_target_noise(
             v = torch.tensor(rng.randn(n_c, y_norm.shape[1]), dtype=y_norm.dtype)
             y_out[corrupt_mask] = F.normalize(v, p=2, dim=-1)
         else:
-            # Systematic 120-deg azimuth bias around z-axis
+            # Systematic 120-deg rotation bias on S^1 (2D) or around z-axis on S^2 (3D)
             ang = math.radians(120.0)
             ca, sa = math.cos(ang), math.sin(ang)
             yc = y_norm[corrupt_mask]
             x_r = ca * yc[:, 0] - sa * yc[:, 1]
             y_r = sa * yc[:, 0] + ca * yc[:, 1]
-            y_out[corrupt_mask] = F.normalize(torch.stack([x_r, y_r, yc[:, 2]], dim=-1), p=2, dim=-1)
+            if y_norm.shape[1] == 2:
+                y_out[corrupt_mask] = F.normalize(torch.stack([x_r, y_r], dim=-1), p=2, dim=-1)
+            else:
+                y_out[corrupt_mask] = F.normalize(torch.stack([x_r, y_r, yc[:, 2]], dim=-1), p=2, dim=-1)
     else:
         if mode == "heavy":
             # Symmetric heavy-tailed outliers (+/- 3.5 to 5.5 sigma)
