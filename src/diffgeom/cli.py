@@ -22,11 +22,17 @@ def build_notebooks_main() -> None:
         "imagery_organamnist",
         "timeseries_insectsound",
         "tabular_gas_drift",
+        "imagery_bloodmnist",
+        "imagery_eurosat",
+        "imagery_insectsound_spec",
     ]
     reg_keys = [
         "reg_imagery_smallnorb",
         "reg_ts_cmapss",
         "reg_tabular_superconduct",
+        "reg_imagery_coil100",
+        "reg_tabular_sarcos",
+        "reg_ts_benzene",
     ]
     parser.add_argument(
         "--dataset",
@@ -51,10 +57,10 @@ def build_notebooks_main() -> None:
         if not script_path.exists():
             raise FileNotFoundError(f"Could not locate {script_path}")
         mod = runpy.run_path(str(script_path), run_name="diffgeom._notebook_builder")
-        targets = args.notebooks or list(range(1, 19))
+        targets = args.notebooks or list(range(1, 20))
         for idx in targets:
-            if idx < 1 or idx > 18:
-                raise ValueError(f"CIFAR-100 notebook index must be in 1..18, got {idx}")
+            if idx < 1 or idx > 19:
+                raise ValueError(f"CIFAR-100 notebook index must be in 1..19, got {idx}")
             mod[f"build_notebook_{idx:02d}"]()
     elif args.dataset == "all_regression" or args.dataset in reg_keys:
         script_path = repo_root / "scripts" / "build_regression_notebooks.py"

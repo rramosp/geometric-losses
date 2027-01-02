@@ -179,7 +179,8 @@ print(f"Loaded {{len(ALL_KEYS)}} methods x {{len(POINTS)}} data regimes for {{SP
             "type": "code",
             "source": r"""
 # Master Test RMSE & R^2 Summary Table across all data regimes
-hdr = f"{'Method':<18s} | {'Fam':<9s} | " + " | ".join(f"{p:>5d}%" for p in POINTS) + " | Full R²"
+extra_h = " | Full Deg°" if SPEC.is_spherical else ""
+hdr = f"{'Method':<18s} | {'Fam':<9s} | " + " | ".join(f"{p:>5d}%" for p in POINTS) + " | Full R²" + extra_h
 print(hdr)
 print("-" * len(hdr))
 for mk in ALL_KEYS:
@@ -187,7 +188,8 @@ for mk in ALL_KEYS:
     fam = "Tree" if mk == "hgb_tree" else REG_ABL_BY_KEY[mk].family
     vals = [RES[mk][p]["test_rmse"] for p in POINTS]
     r2_full = RES[mk][POINTS[-1]]["test_r2"]
-    print(f"{short:<18s} | {fam:<9s} | " + " | ".join(f"{v:6.3f}" for v in vals) + f" | {r2_full:+7.3f}")
+    ang_s = f" | {RES[mk][POINTS[-1]].get('test_ang_deg', float('nan')):8.2f}°" if SPEC.is_spherical else ""
+    print(f"{short:<18s} | {fam:<9s} | " + " | ".join(f"{v:6.3f}" for v in vals) + f" | {r2_full:+7.3f}" + ang_s)
 """,
         },
         {

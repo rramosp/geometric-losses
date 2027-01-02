@@ -155,6 +155,7 @@ from .geometry import (
     woodbury_coupled_ngd_direction,
 )
 from .label_noise import (
+    HUMAN_NOISE_REGIME,
     LN_METHOD_BY_KEY,
     LN_METHOD_SPECS,
     NOISE_REGIME_BY_KEY,
@@ -164,6 +165,7 @@ from .label_noise import (
     generalized_cross_entropy_loss,
     hybrid_gce_bw_flatness_loss,
     inject_label_noise,
+    load_cifar100n_human_labels,
     run_label_noise_suite,
     symmetric_cross_entropy_loss,
     train_and_eval_label_noise_run,
@@ -258,6 +260,7 @@ __all__ = [
     "DATASET_SPECS",
     "FS_METHOD_BY_KEY",
     "FS_METHOD_SPECS",
+    "HUMAN_NOISE_REGIME",
     "IMAGE_CORRUPTIONS",
     "IMAGE_CORRUPTION_GROUPS",
     "LN_METHOD_BY_KEY",
@@ -429,6 +432,7 @@ __all__ = [
     "hyperboloid_dewitt_dist_sq",
     "inject_label_noise",
     "inject_target_noise",
+    "load_cifar100n_human_labels",
     "load_cross_domain_transfer_datasets",
     "load_multimodal_dataset",
     "load_regression_dataset",

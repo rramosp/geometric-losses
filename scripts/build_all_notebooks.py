@@ -11521,6 +11521,223 @@ plt.show()
     build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "18 - label noise robustness.ipynb", cells)
 
 
+def build_notebook_19() -> None:
+    cells = [
+        {
+            "type": "markdown",
+            "source": r"""
+# Notebook 19: Real Human Crowdsourced Label Noise (`CIFAR-100N`) vs. Matched Synthetic Noise
+
+## Research Question
+Notebook 18 demonstrated strong resistance of bounded and flat differential-geometric losses under **synthetic** symmetric and superclass-asymmetric corruption. A critical scientific test is whether these advantages persist under **real, instance-dependent human annotation errors** from Amazon Mechanical Turk (`CIFAR-100N`, Wei et al., ICLR 2022, exact noise rate **`40.20%`**), where annotators systematically confuse visually ambiguous real images rather than flipping labels uniformly at random.
+
+### Controlled 4-Regime Comparison (`10 Models`, Exact Matched `25,000` Train / `10,000` Clean Test, `30` Epochs)
+1. **`0% Clean`** (`clean_0`) — noise-free reference
+2. **`40% Synthetic Sym`** (`sym_40`) — matched-rate random label flips
+3. **`40% Synthetic Asym`** (`asym_40`) — matched-rate within-superclass flips
+4. **`40.2% Real Human (CIFAR-100N)`** (`human_cifar100n`) — genuine crowdsourced AMT noisy labels aligned 1-to-1 with canonical CIFAR-100 indices
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path.cwd()
+for p in [Path.cwd(), Path.cwd().parent, Path.cwd().parent.parent, Path.cwd() / Path("projects") / Path("diffgeom")]:
+    if (p / "config.yaml").exists():
+        PROJECT_ROOT = p
+        if str(p / "src") not in sys.path:
+            sys.path.insert(0, str(p / "src"))
+        break
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from diffgeom.label_noise import (
+    LN_METHOD_BY_KEY,
+    LN_METHOD_SPECS,
+    NOISE_REGIME_BY_KEY,
+    load_cifar100n_human_labels,
+    run_label_noise_suite,
+)
+
+REGIME_LIST = ["clean_0", "sym_40", "asym_40", "human_cifar100n"]
+t0 = time.perf_counter()
+LN = run_label_noise_suite(
+    regime_keys=REGIME_LIST,
+    samples_per_class=250,
+    channels=(24, 48, 96),
+    epochs=30,
+    batch_size=256,
+    seed=7,
+    noise_seed=42,
+    parallel=True,
+    use_cache=True,
+    verbose=True,
+)
+c100n = load_cifar100n_human_labels()
+wrong_m = c100n["clean_label"] != c100n["noisy_label"]
+within_super = wrong_m & (c100n["clean_coarse_label"] == c100n["noisy_coarse_label"])
+print(
+    f"\nLoaded/completed 40 runs [{LN['signature']}] in {time.perf_counter() - t0:.2f}s | "
+    f"CIFAR-100N real noise={wrong_m.float().mean().item()*100:.2f}% "
+    f"(within-superclass fraction of errors={within_super.float().sum().item()/wrong_m.float().sum().item()*100:.1f}%)"
+)
+
+print("\n=== TABLE 1: CIFAR-100N Real Human Noise (40.2%) vs. Matched-Rate Synthetic Noise (25k Train / 10k Clean Test) ===")
+print(
+    f"{'Model':<16} | {'0% Cln':>6} | {'40% Sym':>7} | {'40% Asym':>8} | {'40% Human':>9} || "
+    f"{'PeakHum':>7} | {'DropHum':>7} | {'MemHum':>6} | {'DenoHum':>7} | {'DetHum':>6}"
+)
+print("-" * 124)
+prev_fam = None
+for spec in LN_METHOD_SPECS:
+    if prev_fam is not None and (spec.family in ("Pure Geom", "Hybrid") and prev_fam != spec.family):
+        print("-" * 124)
+    prev_fam = spec.family
+    rr = LN["results"][spec.key]
+    rh = rr["human_cifar100n"]
+    print(
+        f"{spec.short:<16} | {rr['clean_0']['final_test_top1']:5.2f}% | {rr['sym_40']['final_test_top1']:6.2f}% | "
+        f"{rr['asym_40']['final_test_top1']:7.2f}% | {rh['final_test_top1']:8.2f}% || "
+        f"{rh['peak_test_top1']:6.2f}% | {rh['memorization_drop']:+6.2f} | {rh['final_noisy_mem']:5.1f}% | "
+        f"{rh['final_noisy_true_acc']:6.2f}% | {rh['mid_detect'].get('margin_auroc', 0.5):6.3f}"
+    )
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# Figure 1: Real Human Noise Leaderboard vs. Matched 40% Synthetic Regimes + Heatmap
+keys = [s.key for s in LN_METHOD_SPECS]
+n_m = len(keys)
+cols = [LN_METHOD_BY_KEY[k].color for k in keys]
+
+def _ln_style(spec):
+    if spec.key == "ce":
+        return "--", 3.6, "^", 6.2, 12, 1.0
+    if spec.key == "ce_ls":
+        return "--", 2.9, "^", 5.4, 9, 1.0
+    if spec.family.startswith("Hybrid"):
+        return "-", 2.1, "*", 6.4, 6, 0.80
+    if spec.family == "Classical NR":
+        return "-.", 1.9, "s", 4.8, 5, 0.80
+    return "-", 1.7, "o", 4.5, 4, 0.80
+
+fig, axes = plt.subplots(1, 2, figsize=(20.5, 6.2), gridspec_kw={"width_ratios": [1.05, 1.15]})
+
+mat = np.array([[LN["results"][k][rk]["final_test_top1"] for rk in REGIME_LIST] for k in keys], dtype=np.float64)
+vmax_a = max(float(mat.max()), 42.0)
+im = axes[0].imshow(mat, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=vmax_a)
+axes[0].set_xticks(range(len(REGIME_LIST)))
+axes[0].set_xticklabels([NOISE_REGIME_BY_KEY[rk].short for rk in REGIME_LIST], fontsize=9.2)
+axes[0].set_yticks(range(n_m))
+axes[0].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+for t_lbl, k in zip(axes[0].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls"):
+        t_lbl.set_fontweight("bold")
+axes[0].axhline(3.5, color="white", lw=2.4)
+axes[0].axhline(6.5, color="white", lw=2.4)
+axes[0].axvline(2.5, color="white", lw=2.2)
+for ri in range(n_m):
+    for ci in range(len(REGIME_LIST)):
+        v = mat[ri, ci]
+        col_best = float(mat[:, ci].max())
+        axes[0].text(
+            ci, ri, f"{v:.1f}%", ha="center", va="center", fontsize=8.4,
+            fontweight="bold" if abs(v - col_best) < 1e-6 else "normal",
+            color="white" if v > 0.56 * vmax_a else "black",
+        )
+axes[0].set_title("Clean Test Accuracy (%): Synthetic 40% vs. Real Human 40.2% (CIFAR-100N)", fontsize=10.6, fontweight="bold")
+plt.colorbar(im, ax=axes[0], fraction=0.036, pad=0.02, label="Clean Test Top-1 (%)")
+
+# Panel 1: Horizontal bar comparison of CIFAR-100N Peak vs Final + CE Gain
+y_pos = np.arange(n_m)
+pk_h = [LN["results"][k]["human_cifar100n"]["peak_test_top1"] for k in keys]
+fn_h = [LN["results"][k]["human_cifar100n"]["final_test_top1"] for k in keys]
+ce_h = LN["results"]["ce"]["human_cifar100n"]["final_test_top1"]
+b_pk = axes[1].barh(y_pos, pk_h, color=cols, alpha=0.25, edgecolor=cols, lw=1.0, height=0.72, label="Peak Clean Test (Oracle Early-Stop)")
+b_fn = axes[1].barh(y_pos, fn_h, color=cols, alpha=0.80, edgecolor="#333", lw=0.6, height=0.45, label="Final Clean Test (Epoch 30)")
+for bp, bf, k in zip(b_pk, b_fn, keys):
+    if k in ("ce", "ce_ls"):
+        bf.set_alpha(1.0)
+        bf.set_edgecolor("#111111")
+        bf.set_linewidth(2.1 if k == "ce" else 1.5)
+        bp.set_linewidth(1.5)
+axes[1].axvline(ce_h, color="#1f77b4", ls="--", lw=2.4, alpha=0.95, zorder=10, label=f"CE Baseline ({ce_h:.1f}%)")
+axes[1].axhline(3.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[1].axhline(6.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+axes[1].set_yticks(y_pos)
+axes[1].set_yticklabels([LN_METHOD_BY_KEY[k].short for k in keys], fontsize=8.8)
+for t_lbl, k in zip(axes[1].get_yticklabels(), keys):
+    if k in ("ce", "ce_ls"):
+        t_lbl.set_fontweight("bold")
+axes[1].invert_yaxis()
+mx = max(pk_h)
+for i_m, (pk, fn) in enumerate(zip(pk_h, fn_h)):
+    axes[1].text(pk + mx * 0.015, i_m, f"{fn:.1f}% ({fn - ce_h:+.1f} vs CE)", va="center", fontsize=8.0)
+axes[1].set_xlim(0.0, mx * 1.52)
+axes[1].set_xlabel("Clean Held-Out Test Top-1 Accuracy (%)")
+axes[1].set_title("CIFAR-100N Real Human Noise: Final & Peak Accuracy", fontsize=10.6, fontweight="bold")
+axes[1].legend(fontsize=7.8, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, framealpha=0.92)
+axes[1].grid(axis="x", alpha=0.3)
+
+plt.suptitle("CIFAR-100N Real Human Annotation Noise: Geometric & Hybrid Robustness Validation", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+""",
+        },
+        {
+            "type": "code",
+            "source": r"""
+# Figure 2: Training Dynamics, Memorization & Self-Denoising on Real Human Noise (CIFAR-100N)
+fig, axes = plt.subplots(1, 3, figsize=(20.5, 5.4))
+
+for spec in LN_METHOD_SPECS:
+    r = LN["results"][spec.key]["human_cifar100n"]
+    ls, lw, mk, ms, zo, alp = _ln_style(spec)
+    axes[0].plot(r["curve_epochs"], r["curve_test_top1"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo, label=spec.short)
+    axes[1].plot(r["curve_epochs"], r["curve_noisy_mem"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo)
+    axes[2].plot(r["curve_epochs"], r["curve_noisy_true_acc"], color=spec.color, ls=ls, lw=lw, marker=mk, ms=ms, alpha=alp, zorder=zo)
+
+axes[0].set_title("Clean Test Accuracy vs. Epoch ↑", fontsize=10.8, fontweight="bold")
+axes[0].set_ylabel("Clean Held-Out Test Top-1 (%)")
+axes[1].set_title("Real Human Error Memorization vs. Epoch ↓", fontsize=10.8, fontweight="bold")
+axes[1].set_ylabel("Wrong Human Label Memorization (%)")
+axes[2].set_title("Implicit Self-Denoising on Mislabeled Images ↑", fontsize=10.8, fontweight="bold")
+axes[2].set_ylabel("True Hidden Class Accuracy on Noisy Subset (%)")
+for ax in axes:
+    ax.set_xlabel("Training Epoch")
+    ax.grid(alpha=0.3)
+
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="lower center", ncol=5, fontsize=8.8, frameon=True, bbox_to_anchor=(0.5, -0.06))
+plt.suptitle("CIFAR-100N (40.2% Real AMT Human Noise): Early Learning, Memorization & Self-Denoising", y=1.02, fontsize=13.0)
+plt.tight_layout()
+plt.show()
+
+best_h = max(keys, key=lambda k: LN["results"][k]["human_cifar100n"]["final_test_top1"])
+best_det = max(keys, key=lambda k: LN["results"][k]["human_cifar100n"]["mid_detect"].get("margin_auroc", 0.5))
+print("=== Quantitative Takeaways (CIFAR-100N Real Human Noise) ===")
+print(
+    f"• Best Final Clean Test: {LN_METHOD_BY_KEY[best_h].short} "
+    f"({LN['results'][best_h]['human_cifar100n']['final_test_top1']:.2f}% vs CE {LN['results']['ce']['human_cifar100n']['final_test_top1']:.2f}%, "
+    f"GCE {LN['results']['gce']['human_cifar100n']['final_test_top1']:.2f}%, SCE {LN['results']['sce']['human_cifar100n']['final_test_top1']:.2f}%)"
+)
+print(
+    f"• Best Human-Error Detector (Mid-Train AUROC): {LN_METHOD_BY_KEY[best_det].short} "
+    f"({LN['results'][best_det]['human_cifar100n']['mid_detect'].get('margin_auroc', 0.5):.3f} vs CE "
+    f"{LN['results']['ce']['human_cifar100n']['mid_detect'].get('margin_auroc', 0.5):.3f})"
+)
+""",
+        },
+    ]
+    build_and_execute_notebook(ROOT / "notebooks" / "cifar-100" / "19 - real human label noise (cifar-100n).ipynb", cells)
+
+
 if __name__ == "__main__":
     build_notebook_01()
     build_notebook_02()
@@ -11540,3 +11757,4 @@ if __name__ == "__main__":
     build_notebook_16()
     build_notebook_17()
     build_notebook_18()
+    build_notebook_19()
