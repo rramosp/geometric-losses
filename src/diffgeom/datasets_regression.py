@@ -23,8 +23,10 @@ import torch.nn.functional as F
 from .datasets_multimodal import (
     PREP_CACHE_DIR,
     _ensure_download,
+    load_imagery_bloodmnist,
     load_imagery_organamnist,
     load_tabular_dionis,
+    load_timeseries_satellite,
 )
 
 
@@ -103,6 +105,60 @@ REG_DATASET_SPECS: dict[str, RegDatasetSpec] = {
         epochs=20,
         cl_epochs_per_task=12,
         batch_size=256,
+        lr=2e-3,
+    ),
+    "reg_imagery_coil100": RegDatasetSpec(
+        key="reg_imagery_coil100",
+        folder="imagery-coil100-s1",
+        title="Circular S¹ Pose Regression: COIL-100 3D Turntable Orientation (3×32×32 → S¹ 0°–355°)",
+        modality="imagery",
+        arch="image_2dcnn_spatial",
+        arch_label="Smooth 3-Stage 2D-CNN (2×2 Spatial Grid, GroupNorm+GELU)",
+        target_dim=2,
+        target_unit="S¹ chord",
+        is_spherical=True,
+        n_cl_domains=5,
+        domain_names=("Obj 01-20", "Obj 21-40", "Obj 41-60", "Obj 61-80", "Obj 81-100"),
+        ablation_points=(5, 10, 20, 40, 70, 100),
+        epochs=24,
+        cl_epochs_per_task=14,
+        batch_size=128,
+        lr=3e-3,
+    ),
+    "reg_tabular_sarcos": RegDatasetSpec(
+        key="reg_tabular_sarcos",
+        folder="tabular-sarcos-dynamics",
+        title="Riemannian Robotics Regression: SARCOS 7-DOF Arm Inverse Dynamics (D=21 → Torque N·m)",
+        modality="tabular",
+        arch="tabular_resnet_plr",
+        arch_label="TabularResNet + PLR",
+        target_dim=1,
+        target_unit="N·m",
+        is_spherical=False,
+        n_cl_domains=5,
+        domain_names=("Slow Q1", "Mod-Slow Q2", "Medium Q3", "Fast Q4", "Peak-Dyn Q5"),
+        ablation_points=(2, 5, 10, 25, 50, 100),
+        epochs=20,
+        cl_epochs_per_task=12,
+        batch_size=256,
+        lr=2e-3,
+    ),
+    "reg_ts_benzene": RegDatasetSpec(
+        key="reg_ts_benzene",
+        folder="timeseries-benzene-drift",
+        title="Chemical Sensor Drift Regression: Monash TSER BenzeneConcentration (8×60 → µg/m³)",
+        modality="timeseries",
+        arch="ts_patchtst",
+        arch_label="PatchTST-Lite (Smooth Pre-LN Transformer)",
+        target_dim=1,
+        target_unit="µg/m³",
+        is_spherical=False,
+        n_cl_domains=4,
+        domain_names=("Spring (Mar-May)", "Summer (Jun-Aug)", "Autumn (Sep-Nov)", "Winter (Dec-Feb)"),
+        ablation_points=(5, 10, 20, 40, 70, 100),
+        epochs=20,
+        cl_epochs_per_task=12,
+        batch_size=128,
         lr=2e-3,
     ),
 }
@@ -580,6 +636,487 @@ def load_reg_tabular_superconduct(seed: int = 42) -> dict[str, Any]:
     return bundle
 
 
+# ---------------------------------------------------------------------------
+# 4. COIL-100 Circular S^1 3D Object Turntable Pose Regression (Imagery)
+# ---------------------------------------------------------------------------
+
+
+def load_reg_imagery_coil100(seed: int = 42) -> dict[str, Any]:
+    """Load Columbia COIL-100 (100 objects x 72 angles, 3x32x32 -> unit circle S^1 (cos theta, sin theta))."""
+    cache_p = PREP_CACHE_DIR / f"reg_imagery_coil100_v1_s{seed}.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    import math
+    import re
+
+    from PIL import Image
+
+    zip_p = _ensure_download(
+        "coil100.zip",
+        "http://www.cs.columbia.edu/CAVE/databases/SLAM_coil-20_coil-100/coil-100/coil-100.zip",
+    )
+
+    pat = re.compile(r"obj(\d+)__(\d+)\.png$", re.IGNORECASE)
+    recs: list[tuple[int, int, str]] = []
+    with zipfile.ZipFile(zip_p, "r") as zf:
+        for nm in sorted(zf.namelist()):
+            m = pat.search(nm)
+            if m:
+                recs.append((int(m.group(1)), int(m.group(2)), nm))
+        recs.sort()
+        n_tot = len(recs)
+        X_all = np.empty((n_tot, 3, 32, 32), dtype=np.float32)
+        obj_ids = np.empty((n_tot,), dtype=np.int64)
+        angles_deg = np.empty((n_tot,), dtype=np.float32)
+        for i, (oid, deg, nm) in enumerate(recs):
+            im = Image.open(io.BytesIO(zf.read(nm))).convert("RGB").resize((32, 32), Image.Resampling.BICUBIC)
+            X_all[i] = np.transpose(np.asarray(im, dtype=np.float32) / 255.0, (2, 0, 1))
+            obj_ids[i] = oid
+            angles_deg[i] = float(deg)
+
+    rad = np.deg2rad(angles_deg)
+    y_all = np.stack([np.cos(rad), np.sin(rad)], axis=-1).astype(np.float32)
+
+    # Interleaved circular split per object: 20 evenly spaced unseen test angles (every ~18 deg), 52 train angles
+    test_ang_set = {round(k * 72 / 20) * 5 for k in range(20)}
+    is_test_ang = np.isin(angles_deg.astype(np.int64), sorted(test_ang_set))
+    tr_idx = np.flatnonzero(~is_test_ang)
+    te_idx = np.flatnonzero(is_test_ang)
+    rng = np.random.RandomState(seed)
+    rng.shuffle(tr_idx)
+    rng.shuffle(te_idx)
+
+    # Zero-leakage per-channel RGB standardization fit strictly on ID train
+    mu = X_all[tr_idx].mean(axis=(0, 2, 3), keepdims=True)
+    sd = X_all[tr_idx].std(axis=(0, 2, 3), keepdims=True) + 1e-6
+
+    def _norm(arr: np.ndarray) -> torch.Tensor:
+        return torch.tensor(np.clip((arr - mu) / sd, -8.0, 8.0), dtype=torch.float32)
+
+    X_tr = _norm(X_all[tr_idx])
+    y_tr = torch.tensor(y_all[tr_idx], dtype=torch.float32)
+    X_te = _norm(X_all[te_idx])
+    y_te = torch.tensor(y_all[te_idx], dtype=torch.float32)
+
+    # 5 Sequential Object Cohorts (20 objects each) for Continual S^1 Pose Regression
+    cl_domains = []
+    dom_names = REG_DATASET_SPECS["reg_imagery_coil100"].domain_names
+    for di, dname in enumerate(dom_names):
+        lo, hi = di * 20 + 1, (di + 1) * 20
+        m_tr = (obj_ids >= lo) & (obj_ids <= hi) & (~is_test_ang)
+        m_te = (obj_ids >= lo) & (obj_ids <= hi) & is_test_ang
+        itr = np.flatnonzero(m_tr)
+        ite = np.flatnonzero(m_te)
+        rd = np.random.RandomState(seed + 31 * di)
+        rd.shuffle(itr)
+        rd.shuffle(ite)
+        cl_domains.append({
+            "name": dname,
+            "X_train": _norm(X_all[itr]),
+            "y_train": torch.tensor(y_all[itr], dtype=torch.float32),
+            "X_test": _norm(X_all[ite]),
+            "y_test": torch.tensor(y_all[ite], dtype=torch.float32),
+        })
+
+    # Real OOD shifts: (1) 90/270-deg image-plane rotation (breaks horizontal turntable axis!) + (2) BloodMNIST RGB Far-OOD
+    rng_o = np.random.RandomState(seed + 77)
+    x_inplane = X_te.clone()
+    ks = rng_o.choice([1, 3], size=x_inplane.shape[0])
+    for i in range(x_inplane.shape[0]):
+        x_inplane[i] = torch.rot90(X_te[i], k=int(ks[i]), dims=(-2, -1))
+    bl = load_imagery_bloodmnist(seed=seed)
+    x_bl_32 = F.interpolate(bl["X_test"][:2000], size=(32, 32), mode="bilinear", align_corners=False)
+
+    # Few-Shot Cross-Object Transfer: Base = Obj 1..70; Novel Cohorts A (Obj 71..75) & B (Obj 76..80)
+    b_tr = np.flatnonzero((obj_ids <= 70) & (~is_test_ang))
+    b_te = np.flatnonzero((obj_ids <= 70) & is_test_ang)
+    rng_fs = np.random.RandomState(seed + 88)
+    rng_fs.shuffle(b_tr)
+    rng_fs.shuffle(b_te)
+
+    transfer_targets = {}
+    for label_t, lo, hi in (("Novel Cohort A (Obj 71-75)", 71, 75), ("Novel Cohort B (Obj 76-80)", 76, 80)):
+        it_tr = np.flatnonzero((obj_ids >= lo) & (obj_ids <= hi) & (~is_test_ang))
+        it_te = np.flatnonzero((obj_ids >= lo) & (obj_ids <= hi) & is_test_ang)
+        rng_fs.shuffle(it_tr)
+        rng_fs.shuffle(it_te)
+        transfer_targets[label_t] = (
+            _norm(X_all[it_tr]),
+            torch.tensor(y_all[it_tr], dtype=torch.float32),
+            _norm(X_all[it_te]),
+            torch.tensor(y_all[it_te], dtype=torch.float32),
+        )
+
+    bundle = {
+        "dataset_key": "reg_imagery_coil100",
+        "X_train": X_tr,
+        "y_train": y_tr,
+        "X_test": X_te,
+        "y_test": y_te,
+        "y_mean": torch.zeros(2, dtype=torch.float32),
+        "y_std": torch.ones(2, dtype=torch.float32),
+        "cl_domains": cl_domains,
+        "ood_real": {
+            "inplane_rot90_270": x_inplane,
+            "bloodmnist_far": x_bl_32,
+        },
+        "fewshot_base": (
+            _norm(X_all[b_tr]),
+            torch.tensor(y_all[b_tr], dtype=torch.float32),
+            _norm(X_all[b_te]),
+            torch.tensor(y_all[b_te], dtype=torch.float32),
+        ),
+        "transfer": transfer_targets,
+        "meta": {
+            "input_shape": (3, 32, 32),
+            "target_dim": 2,
+            "n_train": int(X_tr.shape[0]),
+            "n_test": int(X_te.shape[0]),
+            "pi": math.pi,
+            "source": "Columbia CAVE COIL-100 (100 objects x 72 views, 3x32x32 -> S^1 circular orientation)",
+        },
+    }
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+# ---------------------------------------------------------------------------
+# 5. SARCOS 7-DOF Robot Arm Inverse Dynamics (Tabular Riemannian Mechanics)
+# ---------------------------------------------------------------------------
+
+
+def load_reg_tabular_sarcos(seed: int = 42) -> dict[str, Any]:
+    """Load SARCOS 7-DOF anthropomorphic robot arm inverse dynamics (21D kinematics -> shoulder torque N*m)."""
+    cache_p = PREP_CACHE_DIR / f"reg_tabular_sarcos_v1_s{seed}.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    from scipy.io import loadmat
+
+    p_tr = _ensure_download("sarcos_inv.mat", "http://gaussianprocess.org/gpml/data/sarcos_inv.mat")
+    p_te = _ensure_download("sarcos_inv_test.mat", "http://gaussianprocess.org/gpml/data/sarcos_inv_test.mat")
+
+    m_tr = loadmat(p_tr)
+    m_te = loadmat(p_te)
+    arr_tr = np.asarray(next(v for k, v in m_tr.items() if not k.startswith("__")), dtype=np.float32)
+    arr_te = np.asarray(next(v for k, v in m_te.items() if not k.startswith("__")), dtype=np.float32)
+
+    X_tr_full, y_tr_full = arr_tr[:, :21], arr_tr[:, 21:22]
+    X_te_raw, y_te_np = arr_te[:, :21], arr_te[:, 21:22]
+
+    # Stratify 14,000 ID train samples across torque deciles (leaving 30,484 disjoint rows for extreme-dynamics OOD!)
+    rng = np.random.RandomState(seed)
+    deciles = np.digitize(y_tr_full[:, 0], np.quantile(y_tr_full[:, 0], np.linspace(0.1, 0.9, 9)))
+    id_picks = []
+    for d_bin in np.unique(deciles):
+        ib = np.flatnonzero(deciles == d_bin)
+        rng.shuffle(ib)
+        id_picks.append(ib[: min(1400, len(ib))])
+    id_tr_idx = np.concatenate(id_picks)
+    rng.shuffle(id_tr_idx)
+    unused_mask = np.ones(len(y_tr_full), dtype=bool)
+    unused_mask[id_tr_idx] = False
+    unused_idx = np.flatnonzero(unused_mask)
+
+    X_tr_raw, y_tr_np = X_tr_full[id_tr_idx], y_tr_full[id_tr_idx]
+
+    # Zero-leakage per-feature standardization strictly on ID train
+    mu = X_tr_raw.mean(axis=0, keepdims=True)
+    sd = X_tr_raw.std(axis=0, keepdims=True) + 1e-6
+
+    def _norm(a: np.ndarray) -> torch.Tensor:
+        return torch.tensor(np.clip((a - mu) / sd, -10.0, 10.0), dtype=torch.float32)
+
+    y_mean = torch.tensor([float(y_tr_np.mean())], dtype=torch.float32)
+    y_std = torch.tensor([float(y_tr_np.std()) + 1e-6], dtype=torch.float32)
+
+    # 5 Sequential Kinematic Speed Regimes (joint velocity norm ||q_dot||_2 quintiles) for Continual Learning
+    vel_tr = np.linalg.norm(X_tr_full[:, 7:14], axis=1)
+    vel_te = np.linalg.norm(X_te_raw[:, 7:14], axis=1)
+    q_edges = np.quantile(vel_tr, [0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    q_edges[-1] += 1e-4
+    dom_names = REG_DATASET_SPECS["reg_tabular_sarcos"].domain_names
+    cl_domains = []
+    for di, dname in enumerate(dom_names):
+        m_tr = (vel_tr >= q_edges[di]) & (vel_tr < q_edges[di + 1])
+        m_te = (vel_te >= q_edges[di]) & (vel_te < q_edges[di + 1])
+        itr = np.flatnonzero(m_tr)
+        ite = np.flatnonzero(m_te)
+        rd = np.random.RandomState(seed + 43 * di)
+        rd.shuffle(itr)
+        rd.shuffle(ite)
+        cl_domains.append({
+            "name": dname,
+            "X_train": _norm(X_tr_full[itr[:3500]]),
+            "y_train": torch.tensor(y_tr_full[itr[:3500]], dtype=torch.float32),
+            "X_test": _norm(X_te_raw[ite]),
+            "y_test": torch.tensor(y_te_np[ite], dtype=torch.float32),
+        })
+
+    # Real OOD shifts: (1) Extreme kinetic-energy dynamics from unused rows + (2) Dionis 21D Far-OOD
+    ke_unused = np.linalg.norm(X_tr_full[unused_idx, 7:14], axis=1) + 0.5 * np.linalg.norm(X_tr_full[unused_idx, 14:21], axis=1)
+    top_ke = unused_idx[np.argsort(ke_unused)[-2000:]]
+    dionis = load_tabular_dionis(seed=seed)
+    x_far = dionis["X_test"][:2000, :21].contiguous()
+
+    # Few-Shot Regime Extrapolation: Base = Low/Med speed (<=60% ||q_dot||) -> High (60-85%) & Extreme (Top 15%)
+    q60, q85 = float(np.quantile(vel_tr, 0.60)), float(np.quantile(vel_tr, 0.85))
+    r_fs = np.random.RandomState(seed + 71)
+    b_tr = np.flatnonzero(vel_tr <= q60)
+    b_te = np.flatnonzero(vel_te <= q60)
+    r_fs.shuffle(b_tr)
+    r_fs.shuffle(b_te)
+
+    hi_tr = np.flatnonzero((vel_tr > q60) & (vel_tr <= q85))
+    hi_te = np.flatnonzero((vel_te > q60) & (vel_te <= q85))
+    ex_tr = np.flatnonzero(vel_tr > q85)
+    ex_te = np.flatnonzero(vel_te > q85)
+    r_fs.shuffle(hi_tr)
+    r_fs.shuffle(hi_te)
+    r_fs.shuffle(ex_tr)
+    r_fs.shuffle(ex_te)
+
+    bundle = {
+        "dataset_key": "reg_tabular_sarcos",
+        "X_train": _norm(X_tr_raw),
+        "y_train": torch.tensor(y_tr_np, dtype=torch.float32),
+        "X_test": _norm(X_te_raw),
+        "y_test": torch.tensor(y_te_np, dtype=torch.float32),
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "cl_domains": cl_domains,
+        "ood_real": {
+            "extreme_dynamics_ood": _norm(X_tr_full[top_ke]),
+            "dionis_tabular_far": x_far,
+        },
+        "fewshot_base": (
+            _norm(X_tr_full[b_tr[:12000]]),
+            torch.tensor(y_tr_full[b_tr[:12000]], dtype=torch.float32),
+            _norm(X_te_raw[b_te]),
+            torch.tensor(y_te_np[b_te], dtype=torch.float32),
+        ),
+        "transfer": {
+            "High-Speed Dynamics (60-85%)": (
+                _norm(X_tr_full[hi_tr[:3500]]),
+                torch.tensor(y_tr_full[hi_tr[:3500]], dtype=torch.float32),
+                _norm(X_te_raw[hi_te]),
+                torch.tensor(y_te_np[hi_te], dtype=torch.float32),
+            ),
+            "Extreme-Speed Dynamics (Top 15%)": (
+                _norm(X_tr_full[ex_tr[:3500]]),
+                torch.tensor(y_tr_full[ex_tr[:3500]], dtype=torch.float32),
+                _norm(X_te_raw[ex_te]),
+                torch.tensor(y_te_np[ex_te], dtype=torch.float32),
+            ),
+        },
+        "meta": {
+            "input_shape": (21,),
+            "target_dim": 1,
+            "n_train": len(y_tr_np),
+            "n_test": len(y_te_np),
+            "source": "SARCOS 7-DOF Robot Arm Inverse Dynamics (gaussianprocess.org GPML, 21D -> torque N*m)",
+        },
+    }
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+# ---------------------------------------------------------------------------
+# 6. Monash TSER BenzeneConcentration Chemical Sensor Drift (Time Series)
+# ---------------------------------------------------------------------------
+
+
+def _parse_benzene_ts_file(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parse timestamped 8-channel Monash TSER BenzeneConcentration .ts file -> (X, y, start_months)."""
+    import re
+
+    val_re = re.compile(r",([^,)]+)\)")
+    mon_re = re.compile(r"\(\d{4}-(\d{2})-\d{2}")
+    xs, ys, months = [], [], []
+    in_data = False
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if not in_data:
+                if s.lower().startswith("@data"):
+                    in_data = True
+                continue
+            body, _, y_str = s.rpartition("):")
+            if not body:
+                continue
+            try:
+                target = float(y_str)
+            except ValueError:
+                continue
+            ch_strs = (body + ")").split("):(")
+            if len(ch_strs) != 8:
+                continue
+            m_match = mon_re.search(ch_strs[0])
+            mon = int(m_match.group(1)) if m_match else 1
+            chans = []
+            ok = True
+            for cs in ch_strs:
+                if not cs.endswith(")"):
+                    cs = cs + ")"
+                vals = val_re.findall(cs)
+                if len(vals) != 240:
+                    ok = False
+                    break
+                arr = np.array([np.nan if v == "?" else float(v) for v in vals], dtype=np.float32)
+                bad = ~np.isfinite(arr)
+                if bad.any():
+                    if bad.all():
+                        ok = False
+                        break
+                    idx = np.arange(240)
+                    arr[bad] = np.interp(idx[bad], idx[~bad], arr[~bad])
+                chans.append(arr)
+            if ok and np.isfinite(target):
+                xs.append(np.stack(chans, axis=0))
+                ys.append(target)
+                months.append(mon)
+    return (
+        np.stack(xs, axis=0).astype(np.float32),
+        np.asarray(ys, dtype=np.float32)[:, None],
+        np.asarray(months, dtype=np.int64),
+    )
+
+
+def load_reg_ts_benzene(seed: int = 42) -> dict[str, Any]:
+    """Load Monash TSER BenzeneConcentration (8ch chemical+climate sensors, 60 4-hr steps -> benzene ug/m^3)."""
+    cache_p = PREP_CACHE_DIR / f"reg_ts_benzene_v1_s{seed}.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    p_tr = _ensure_download(
+        "tser_BenzeneConcentration_TRAIN.ts",
+        "https://zenodo.org/records/3902673/files/BenzeneConcentration_TRAIN.ts?download=1",
+    )
+    p_te = _ensure_download(
+        "tser_BenzeneConcentration_TEST.ts",
+        "https://zenodo.org/records/3902673/files/BenzeneConcentration_TEST.ts?download=1",
+    )
+    x_tr_240, y_tr_np, m_tr = _parse_benzene_ts_file(p_tr)
+    x_te_240, y_te_np, m_te = _parse_benzene_ts_file(p_te)
+
+    # Anti-aliased 4x downsampling (240 hourly -> 60 4-hr blocks) for crisp PatchTST-Lite temporal tokens
+    x_tr_raw = F.avg_pool1d(torch.from_numpy(x_tr_240), kernel_size=4, stride=4).numpy()
+    x_te_raw = F.avg_pool1d(torch.from_numpy(x_te_240), kernel_size=4, stride=4).numpy()
+
+    # Zero-leakage per-channel standardization fit strictly on official ID train (preserves chronological drift!)
+    mu = x_tr_raw.mean(axis=(0, 2), keepdims=True)
+    sd = x_tr_raw.std(axis=(0, 2), keepdims=True) + 1e-6
+
+    def _norm(a: np.ndarray) -> torch.Tensor:
+        return torch.tensor(np.clip((a - mu) / sd, -10.0, 10.0), dtype=torch.float32)
+
+    X_tr = _norm(x_tr_raw)
+    y_tr = torch.tensor(y_tr_np, dtype=torch.float32)
+    X_te = _norm(x_te_raw)
+    y_te = torch.tensor(y_te_np, dtype=torch.float32)
+    y_mean = torch.tensor([float(y_tr_np.mean())], dtype=torch.float32)
+    y_std = torch.tensor([float(y_tr_np.std()) + 1e-6], dtype=torch.float32)
+
+    # 4 Authentic Chronological Seasons (Spring -> Summer -> Autumn -> Winter) for Continual Domain-Shift Regression
+    X_all = np.concatenate([x_tr_raw, x_te_raw], axis=0)
+    y_all = np.concatenate([y_tr_np, y_te_np], axis=0)
+    m_all = np.concatenate([m_tr, m_te], axis=0)
+    season_defs = [
+        ("Spring (Mar-May)", {3, 4, 5}),
+        ("Summer (Jun-Aug)", {6, 7, 8}),
+        ("Autumn (Sep-Nov)", {9, 10, 11}),
+        ("Winter (Dec-Feb)", {12, 1, 2}),
+    ]
+    cl_domains = []
+    for di, (sname, mset) in enumerate(season_defs):
+        idx_s = np.flatnonzero(np.isin(m_all, sorted(mset)))
+        rd = np.random.RandomState(seed + 59 * di)
+        rd.shuffle(idx_s)
+        cut = round(0.70 * len(idx_s))
+        cl_domains.append({
+            "name": sname,
+            "X_train": _norm(X_all[idx_s[:cut]]),
+            "y_train": torch.tensor(y_all[idx_s[:cut]], dtype=torch.float32),
+            "X_test": _norm(X_all[idx_s[cut:]]),
+            "y_test": torch.tensor(y_all[idx_s[cut:]], dtype=torch.float32),
+        })
+
+    # Real OOD shifts: (1) Chemical-Climate sensor decoupling (mismatched T/RH/AH) + (2) Sentinel-2 satellite Far-OOD
+    rng_o = np.random.RandomState(seed + 77)
+    n_o = min(2000, X_te.shape[0])
+    idx_o = rng_o.choice(X_te.shape[0], size=n_o, replace=False)
+    perm_o = rng_o.permutation(n_o)
+    x_decoupled = torch.cat([X_te[idx_o, :5, :], X_te[idx_o[perm_o], 5:8, :]], dim=1).contiguous()
+    sat = load_timeseries_satellite(seed=seed)
+    x_sat = F.interpolate(sat["X_test"][:n_o, :8, :], size=60, mode="linear", align_corners=False)
+
+    # Few-Shot Seasonal Transfer: Base = Spring+Summer (Mar-Aug) -> Autumn (Sep-Nov) & Winter (Dec-Feb)
+    r_fs = np.random.RandomState(seed + 83)
+    ib = np.flatnonzero(np.isin(m_all, [3, 4, 5, 6, 7, 8]))
+    ia = np.flatnonzero(np.isin(m_all, [9, 10, 11]))
+    iw = np.flatnonzero(np.isin(m_all, [12, 1, 2]))
+    r_fs.shuffle(ib)
+    r_fs.shuffle(ia)
+    r_fs.shuffle(iw)
+    cb, ca, cw = round(0.75 * len(ib)), round(0.50 * len(ia)), round(0.50 * len(iw))
+
+    bundle = {
+        "dataset_key": "reg_ts_benzene",
+        "X_train": X_tr,
+        "y_train": y_tr,
+        "X_test": X_te,
+        "y_test": y_te,
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "cl_domains": cl_domains,
+        "ood_real": {
+            "chem_climate_decoupled": x_decoupled,
+            "sentinel2_satellite_far": x_sat,
+        },
+        "fewshot_base": (
+            _norm(X_all[ib[:cb]]),
+            torch.tensor(y_all[ib[:cb]], dtype=torch.float32),
+            _norm(X_all[ib[cb:]]),
+            torch.tensor(y_all[ib[cb:]], dtype=torch.float32),
+        ),
+        "transfer": {
+            "Autumn Season Shift (Sep-Nov)": (
+                _norm(X_all[ia[:ca]]),
+                torch.tensor(y_all[ia[:ca]], dtype=torch.float32),
+                _norm(X_all[ia[ca:]]),
+                torch.tensor(y_all[ia[ca:]], dtype=torch.float32),
+            ),
+            "Winter Season Shift (Dec-Feb)": (
+                _norm(X_all[iw[:cw]]),
+                torch.tensor(y_all[iw[:cw]], dtype=torch.float32),
+                _norm(X_all[iw[cw:]]),
+                torch.tensor(y_all[iw[cw:]], dtype=torch.float32),
+            ),
+        },
+        "meta": {
+            "input_shape": (8, 60),
+            "target_dim": 1,
+            "n_train": len(y_tr_np),
+            "n_test": len(y_te_np),
+            "source": "Monash TSER BenzeneConcentration (Zenodo 3902673, 8x60 chemical+climate -> ug/m^3)",
+        },
+    }
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
 def load_regression_dataset(dataset_key: str, seed: int = 42) -> dict[str, Any]:
     """Dispatch loader for any differential-geometry regression benchmark dataset."""
     if dataset_key == "reg_imagery_smallnorb":
@@ -588,4 +1125,10 @@ def load_regression_dataset(dataset_key: str, seed: int = 42) -> dict[str, Any]:
         return load_reg_ts_cmapss(seed=seed)
     if dataset_key == "reg_tabular_superconduct":
         return load_reg_tabular_superconduct(seed=seed)
+    if dataset_key == "reg_imagery_coil100":
+        return load_reg_imagery_coil100(seed=seed)
+    if dataset_key == "reg_tabular_sarcos":
+        return load_reg_tabular_sarcos(seed=seed)
+    if dataset_key == "reg_ts_benzene":
+        return load_reg_ts_benzene(seed=seed)
     raise ValueError(f"Unknown regression dataset_key: {dataset_key}")

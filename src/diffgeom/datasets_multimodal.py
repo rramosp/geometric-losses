@@ -175,6 +175,60 @@ DATASET_SPECS: dict[str, DatasetSuiteSpec] = {
         batch_size=256,
         lr=2e-3,
     ),
+    "imagery_bloodmnist": DatasetSuiteSpec(
+        key="imagery_bloodmnist",
+        folder="imagery-bloodmnist",
+        title="RGB Optical Microscopy: MedMNIST+ BloodMNIST (8 Blood Cell Types, 3×28×28) + Stain-Shift & DermaMNIST",
+        modality="imagery",
+        arch="image_2dcnn",
+        arch_label="Smooth 3-Stage 2D-CNN (GroupNorm+GELU)",
+        n_classes=8,
+        n_cl_tasks=4,
+        n_novel_classes=4,
+        imbalanced=True,
+        ablation_points=(2, 5, 10, 25, 50, 100),
+        ablation_is_pct=True,
+        epochs=18,
+        cl_epochs_per_task=10,
+        batch_size=256,
+        lr=2.5e-3,
+    ),
+    "imagery_eurosat": DatasetSuiteSpec(
+        key="imagery_eurosat",
+        folder="imagery-eurosat",
+        title="Earth Observation RGB Imagery: Sentinel-2 EuroSAT (10 Land-Use Classes, 3×32×32) + Atmospheric Haze",
+        modality="imagery",
+        arch="image_2dcnn",
+        arch_label="Smooth 3-Stage 2D-CNN (GroupNorm+GELU)",
+        n_classes=10,
+        n_cl_tasks=5,
+        n_novel_classes=5,
+        imbalanced=False,
+        ablation_points=(5, 15, 50, 150, 400, 1000),
+        ablation_is_pct=False,
+        epochs=18,
+        cl_epochs_per_task=10,
+        batch_size=256,
+        lr=2.5e-3,
+    ),
+    "imagery_insectsound_spec": DatasetSuiteSpec(
+        key="imagery_insectsound_spec",
+        folder="imagery-insectsound-spec",
+        title="Bioacoustic 2D Spectrograms: InsectSound STFT Log-Spectrum (10 Species, 1×28×28, Causal Flip Ablation)",
+        modality="imagery",
+        arch="image_2dcnn",
+        arch_label="Smooth 3-Stage 2D-CNN (GroupNorm+GELU)",
+        n_classes=10,
+        n_cl_tasks=5,
+        n_novel_classes=5,
+        imbalanced=False,
+        ablation_points=(5, 15, 50, 150, 400, 1000),
+        ablation_is_pct=False,
+        epochs=18,
+        cl_epochs_per_task=10,
+        batch_size=256,
+        lr=2.5e-3,
+    ),
 }
 
 TABULAR_CORRUPTIONS: tuple[str, ...] = (
@@ -1143,6 +1197,287 @@ def load_tabular_gas_drift(seed: int = 42) -> dict[str, Any]:
     return bundle
 
 
+def load_imagery_bloodmnist(seed: int = 42) -> dict[str, Any]:
+    """Load MedMNIST+ BloodMNIST (RGB optical microscopy, 8 blood cell classes, 3x28x28) + Stain-Shift & DermaMNIST."""
+    cache_p = PREP_CACHE_DIR / f"imagery_bloodmnist_v1_s{seed}.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    base_url = "https://zenodo.org/records/10519652/files"
+    p_bl = _ensure_download("medmnist_bloodmnist.npz", f"{base_url}/bloodmnist.npz")
+    p_de = _ensure_download("medmnist_dermamnist.npz", f"{base_url}/dermamnist.npz")
+
+    def _load_rgb_npz(p: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        d = np.load(p)
+        outs = []
+        for split in ("train", "val", "test"):
+            x = d[f"{split}_images"].astype(np.float32) / 255.0
+            if x.ndim == 4 and x.shape[-1] == 3:
+                x = np.transpose(x, (0, 3, 1, 2))
+            elif x.ndim == 3:
+                x = np.repeat(x[:, None, :, :], 3, axis=1)
+            y = d[f"{split}_labels"].reshape(-1).astype(np.int64)
+            outs.extend([x, y])
+        return tuple(outs)  # type: ignore[return-value]
+
+    xb_tr, yb_tr, xb_va, yb_va, xb_te, yb_te = _load_rgb_npz(p_bl)
+    xd_tr, yd_tr, _, _, xd_te, yd_te = _load_rgb_npz(p_de)
+
+    # Zero-leakage per-channel RGB mean/std fit strictly on BloodMNIST train
+    mu = xb_tr.mean(axis=(0, 2, 3), keepdims=True)
+    sd = xb_tr.std(axis=(0, 2, 3), keepdims=True) + 1e-6
+
+    def _norm(arr: np.ndarray) -> torch.Tensor:
+        return torch.tensor(np.clip((arr - mu) / sd, -8.0, 8.0), dtype=torch.float32)
+
+    # Deterministic H&E / Wright-Giemsa lab chromatic stain-shift (cross-hospital staining variation) on val/test
+    stain_mat = np.array([[0.82, 0.14, 0.04], [0.10, 0.78, 0.14], [0.06, 0.16, 0.80]], dtype=np.float32)
+
+    def _stain_shift(arr: np.ndarray) -> np.ndarray:
+        nhwc = np.transpose(arr, (0, 2, 3, 1))
+        shifted = np.clip(nhwc @ stain_mat.T * 0.92 + np.array([0.05, -0.02, 0.06], dtype=np.float32), 0.0, 1.0)
+        return np.transpose(shifted, (0, 3, 1, 2))
+
+    xb_st_tr = _stain_shift(xb_va)
+    xb_st_te = _stain_shift(xb_te)
+
+    # DermaMNIST (7 clinical skin lesion classes) subsampled cleanly for transfer & biomedical OOD
+    rng = np.random.RandomState(seed)
+    pd_tr = rng.permutation(len(yd_tr))[: min(3500, len(yd_tr))]
+    pd_te = rng.permutation(len(yd_te))[: min(2000, len(yd_te))]
+
+    org = load_imagery_organamnist(seed=seed)
+    x_org_3ch = org["X_test"][:2000].repeat(1, 3, 1, 1).contiguous()
+
+    # Biologically authentic hematopoiesis lineages:
+    # 0:basophil, 1:eosinophil, 2:erythroblast, 3:ig, 4:lymphocyte, 5:monocyte, 6:neutrophil, 7:platelet
+    fine_to_coarse = torch.tensor([0, 0, 2, 0, 1, 1, 0, 2], dtype=torch.long)
+
+    bundle = {
+        "dataset_key": "imagery_bloodmnist",
+        "X_train": _norm(xb_tr),
+        "y_train": torch.tensor(yb_tr, dtype=torch.long),
+        "X_test": _norm(xb_te),
+        "y_test": torch.tensor(yb_te, dtype=torch.long),
+        "fine_to_coarse": fine_to_coarse,
+        "ood_real": {
+            "dermamnist_lesion": _norm(xd_te[pd_te]),
+            "organamnist_ct_far": x_org_3ch,
+        },
+        "transfer": {
+            "BloodMNIST Lab Stain-Shift": (
+                _norm(xb_st_tr),
+                torch.tensor(yb_va, dtype=torch.long),
+                _norm(xb_st_te),
+                torch.tensor(yb_te, dtype=torch.long),
+            ),
+            "DermaMNIST Skin Lesions (7 cls)": (
+                _norm(xd_tr[pd_tr]),
+                torch.tensor(yd_tr[pd_tr], dtype=torch.long),
+                _norm(xd_te[pd_te]),
+                torch.tensor(yd_te[pd_te], dtype=torch.long),
+            ),
+        },
+        "meta": {
+            "n_classes": 8,
+            "input_shape": (3, 28, 28),
+            "n_train": len(yb_tr),
+            "n_test": len(yb_te),
+            "source": "MedMNIST+ Zenodo 10519652 (BloodMNIST RGB + Stain-Shift + DermaMNIST)",
+        },
+    }
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+def load_imagery_eurosat(seed: int = 42) -> dict[str, Any]:
+    """Load Sentinel-2 EuroSAT RGB (10 land-use classes, 3x32x32) + Atmospheric Haze & BloodMNIST transfer/OOD."""
+    cache_p = PREP_CACHE_DIR / f"imagery_eurosat_v1_s{seed}.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    from PIL import Image
+
+    zip_p = _ensure_download(
+        "eurosat_rgb.zip",
+        "https://zenodo.org/records/7711810/files/EuroSAT_RGB.zip?download=1",
+    )
+
+    by_cls: dict[str, list[str]] = {}
+    with zipfile.ZipFile(zip_p, "r") as zf:
+        for name in sorted(zf.namelist()):
+            if name.lower().endswith((".jpg", ".jpeg", ".png")) and "/" in name:
+                cls_name = name.split("/")[-2]
+                by_cls.setdefault(cls_name, []).append(name)
+        cls_names = sorted(by_cls.keys())
+        if len(cls_names) != 10:
+            raise RuntimeError(f"Expected 10 EuroSAT classes, found {len(cls_names)}: {cls_names}")
+
+        rng = np.random.RandomState(seed)
+
+        def _decode_list(names_lbls: list[tuple[str, int]]) -> tuple[np.ndarray, np.ndarray]:
+            xs = np.empty((len(names_lbls), 3, 32, 32), dtype=np.float32)
+            ys = np.empty((len(names_lbls),), dtype=np.int64)
+            for idx_i, (nm, ci) in enumerate(names_lbls):
+                im = Image.open(io.BytesIO(zf.read(nm))).convert("RGB").resize((32, 32), Image.Resampling.BICUBIC)
+                arr = np.asarray(im, dtype=np.float32) / 255.0
+                xs[idx_i] = np.transpose(arr, (2, 0, 1))
+                ys[idx_i] = ci
+            return xs, ys
+
+        # Disjoint per-class pools: 1000 ID train + 400 ID test + 300 Haze support + 200 Haze query = 1900/class
+        tr_items, te_items, hz_tr_items, hz_te_items = [], [], [], []
+        for ci, cn in enumerate(cls_names):
+            files = list(by_cls[cn])
+            rng.shuffle(files)
+            tr_items.extend([(f, ci) for f in files[:1000]])
+            te_items.extend([(f, ci) for f in files[1000:1400]])
+            hz_tr_items.extend([(f, ci) for f in files[1400:1700]])
+            hz_te_items.extend([(f, ci) for f in files[1700:1900]])
+        rng.shuffle(tr_items)
+        rng.shuffle(te_items)
+        rng.shuffle(hz_tr_items)
+        rng.shuffle(hz_te_items)
+
+        x_tr, y_tr = _decode_list(tr_items)
+        x_te, y_te = _decode_list(te_items)
+        x_hz_tr, y_hz_tr = _decode_list(hz_tr_items)
+        x_hz_te, y_hz_te = _decode_list(hz_te_items)
+
+    # Zero-leakage per-channel RGB mean/std fit strictly on ID train
+    mu = x_tr.mean(axis=(0, 2, 3), keepdims=True)
+    sd = x_tr.std(axis=(0, 2, 3), keepdims=True) + 1e-6
+
+    def _norm(arr: np.ndarray) -> torch.Tensor:
+        return torch.tensor(np.clip((arr - mu) / sd, -8.0, 8.0), dtype=torch.float32)
+
+    # Physics-motivated Sentinel-2 Rayleigh atmospheric haze + thin cloud veil radiative shift
+    def _apply_haze(arr: np.ndarray) -> np.ndarray:
+        t_in = torch.from_numpy(arr)
+        bl = F.avg_pool2d(F.pad(t_in, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1).numpy()
+        path_rad = np.array([0.52, 0.56, 0.64], dtype=np.float32)[None, :, None, None]
+        return np.clip(0.62 * bl + 0.38 * path_rad, 0.0, 1.0)
+
+    x_hz_tr_s = _apply_haze(x_hz_tr)
+    x_hz_te_s = _apply_haze(x_hz_te)
+
+    # Far-OOD & Cross-Domain Vision Transfer: BloodMNIST RGB resized 28->32
+    bl = load_imagery_bloodmnist(seed=seed)
+    x_bl_tr = F.interpolate(bl["X_train"][:3000], size=(32, 32), mode="bilinear", align_corners=False)
+    x_bl_te = F.interpolate(bl["X_test"][:2000], size=(32, 32), mode="bilinear", align_corners=False)
+
+    # Geographic land-cover superclasses:
+    # 0:AnnualCrop, 1:Forest, 2:HerbaceousVeg, 3:Highway, 4:Industrial,
+    # 5:Pasture, 6:PermanentCrop, 7:Residential, 8:River, 9:SeaLake
+    fine_to_coarse = torch.tensor([0, 1, 1, 2, 2, 0, 0, 2, 3, 3], dtype=torch.long)
+
+    bundle = {
+        "dataset_key": "imagery_eurosat",
+        "X_train": _norm(x_tr),
+        "y_train": torch.tensor(y_tr, dtype=torch.long),
+        "X_test": _norm(x_te),
+        "y_test": torch.tensor(y_te, dtype=torch.long),
+        "fine_to_coarse": fine_to_coarse,
+        "ood_real": {
+            "atmospheric_haze_shift": _norm(x_hz_te_s),
+            "bloodmnist_microscopy_far": x_bl_te,
+        },
+        "transfer": {
+            "Hazy Sentinel-2 Shift (10 cls)": (
+                _norm(x_hz_tr_s),
+                torch.tensor(y_hz_tr, dtype=torch.long),
+                _norm(x_hz_te_s),
+                torch.tensor(y_hz_te, dtype=torch.long),
+            ),
+            "BloodMNIST Microscopy (8 cls)": (
+                x_bl_tr,
+                bl["y_train"][:3000],
+                x_bl_te,
+                bl["y_test"][:2000],
+            ),
+        },
+        "meta": {
+            "n_classes": 10,
+            "input_shape": (3, 32, 32),
+            "n_train": len(y_tr),
+            "n_test": len(y_te),
+            "source": "Sentinel-2 EuroSAT RGB (Zenodo 7711810, 3x32x32) + Atmospheric Haze & BloodMNIST",
+        },
+    }
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
+def load_imagery_insectsound_spec(seed: int = 42) -> dict[str, Any]:
+    """Causal ablation: exact same MONSTER InsectSound splits mapped from raw 1D waveforms to 2D STFT log-spectrograms."""
+    cache_p = PREP_CACHE_DIR / f"imagery_insectsound_spec_v1_s{seed}.pt"
+    if cache_p.exists():
+        return torch.load(cache_p, weights_only=False)
+
+    from scipy.signal import stft
+
+    # Reuse the exact prepared 1D waveforms & splits from timeseries_insectsound (zero new download, 1-to-1 sample parity!)
+    ts_b = load_timeseries_insectsound(seed=seed)
+
+    def _to_log_spec_28(x_1d: torch.Tensor) -> np.ndarray:
+        arr = x_1d.cpu().numpy()[:, 0, :]  # (N, 600)
+        _, _, zxx = stft(arr, nperseg=64, noverlap=44, axis=-1, boundary="zeros")
+        mag = np.log1p(np.abs(zxx).astype(np.float32))  # (N, 33, 31)
+        t_mag = torch.from_numpy(mag[:, None, :, :])
+        t_28 = F.interpolate(t_mag, size=(28, 28), mode="bilinear", align_corners=False)
+        return t_28.numpy()
+
+    s_tr = _to_log_spec_28(ts_b["X_train"])
+    s_te = _to_log_spec_28(ts_b["X_test"])
+    mu = float(s_tr.mean())
+    sd = float(s_tr.std()) + 1e-6
+
+    def _norm_spec(arr: np.ndarray) -> torch.Tensor:
+        return torch.tensor(np.clip((arr - mu) / sd, -8.0, 8.0), dtype=torch.float32)
+
+    ps_tr_x, ps_tr_y, ps_te_x, ps_te_y = ts_b["transfer"]["Pitch-Shifted Insects (1.35x)"]
+    au_tr_x, au_tr_y, au_te_x, au_te_y = ts_b["transfer"]["AudioMNIST Spoken Digits"]
+    s_ps_tr = _norm_spec(_to_log_spec_28(ps_tr_x))
+    s_ps_te = _norm_spec(_to_log_spec_28(ps_te_x))
+    s_au_tr = _norm_spec(_to_log_spec_28(au_tr_x))
+    s_au_te = _norm_spec(_to_log_spec_28(au_te_x))
+
+    bundle = {
+        "dataset_key": "imagery_insectsound_spec",
+        "X_train": _norm_spec(s_tr),
+        "y_train": ts_b["y_train"].clone(),
+        "X_test": _norm_spec(s_te),
+        "y_test": ts_b["y_test"].clone(),
+        "fine_to_coarse": ts_b["fine_to_coarse"].clone(),
+        "ood_real": {
+            "pitch_shift_1.35x_spec": s_ps_te,
+            "audiomnist_speech_spec": s_au_te,
+        },
+        "transfer": {
+            "Pitch-Shifted Insects (1.35x Spec)": (s_ps_tr, ps_tr_y.clone(), s_ps_te, ps_te_y.clone()),
+            "AudioMNIST Spoken Digits (Spec)": (s_au_tr, au_tr_y.clone(), s_au_te, au_te_y.clone()),
+        },
+        "meta": {
+            "n_classes": 10,
+            "input_shape": (1, 28, 28),
+            "n_train": int(ts_b["y_train"].shape[0]),
+            "n_test": int(ts_b["y_test"].shape[0]),
+            "source": "MONSTER InsectSound 1D->2D STFT Log-Spectrogram Causal Ablation (exact sample parity)",
+        },
+    }
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_p.with_suffix(".pt.tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, cache_p)
+    return bundle
+
+
 def load_multimodal_dataset(dataset_key: str, seed: int = 42) -> dict[str, Any]:
     """Dispatch loader for any multimodal classification benchmark dataset."""
     if dataset_key == "tabular_dionis":
@@ -1159,6 +1494,12 @@ def load_multimodal_dataset(dataset_key: str, seed: int = 42) -> dict[str, Any]:
         return load_timeseries_insectsound(seed=seed)
     if dataset_key == "tabular_gas_drift":
         return load_tabular_gas_drift(seed=seed)
+    if dataset_key == "imagery_bloodmnist":
+        return load_imagery_bloodmnist(seed=seed)
+    if dataset_key == "imagery_eurosat":
+        return load_imagery_eurosat(seed=seed)
+    if dataset_key == "imagery_insectsound_spec":
+        return load_imagery_insectsound_spec(seed=seed)
     raise ValueError(f"Unknown dataset_key: {dataset_key}")
 
 
