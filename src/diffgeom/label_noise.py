@@ -65,7 +65,37 @@ NOISE_REGIMES: tuple[NoiseRegimeSpec, ...] = (
     NoiseRegimeSpec("asym_40", "Superclass-Asym 40% Noise", "40% Asym", "asymmetric_superclass", 0.40),
 )
 
-NOISE_REGIME_BY_KEY: dict[str, NoiseRegimeSpec] = {r.key: r for r in NOISE_REGIMES}
+HUMAN_NOISE_REGIME = NoiseRegimeSpec(
+    "human_cifar100n", "CIFAR-100N Real Human Noise (40.2%)", "40% Human", "human_cifar100n", 0.402
+)
+
+NOISE_REGIME_BY_KEY: dict[str, NoiseRegimeSpec] = {
+    **{r.key: r for r in NOISE_REGIMES},
+    HUMAN_NOISE_REGIME.key: HUMAN_NOISE_REGIME,
+}
+
+
+def load_cifar100n_human_labels(cache_dir: str | Path | None = None) -> dict[str, torch.Tensor]:
+    """Download (if needed) and load the official UCSC CIFAR-100N human AMT noisy labels (50,000 train)."""
+    import urllib.request
+
+    root = Path.home() / ".cache" / "diffgeom" / "raw" if cache_dir is None else Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    pt_path = root / "CIFAR-100_human.pt"
+    if not pt_path.exists():
+        url = "https://raw.githubusercontent.com/UCSC-REAL/cifar-10-100n/main/data/CIFAR-100_human.pt"
+        tmp = pt_path.with_suffix(".pt.tmp")
+        req = urllib.request.Request(url, headers={"User-Agent": "python-urllib/3"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            tmp.write_bytes(resp.read())
+        os.replace(tmp, pt_path)
+    raw = torch.load(pt_path, weights_only=False)
+    return {
+        "clean_label": torch.as_tensor(raw["clean_label"], dtype=torch.long),
+        "noisy_label": torch.as_tensor(raw["noisy_label"], dtype=torch.long),
+        "clean_coarse_label": torch.as_tensor(raw["clean_coarse_label"], dtype=torch.long),
+        "noisy_coarse_label": torch.as_tensor(raw["noisy_coarse_label"], dtype=torch.long),
+    }
 
 
 @dataclass(frozen=True)
@@ -370,13 +400,18 @@ def train_and_eval_label_noise_run(
     checkpoint_epochs: Sequence[int] = (1, 3, 5, 8, 12, 16, 20, 25, 30),
     seed: int = 7,
     noise_seed: int = 42,
+    y_train_noisy_override: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Train one model under a specified label-noise regime and record memorization curves & detection AUROC."""
     regime = NOISE_REGIME_BY_KEY[regime_key]
     n_classes = int(y_train_clean.max().item()) + 1
-    y_train_noisy, is_clean = inject_label_noise(
-        y_train_clean, fine_to_coarse, mode=regime.mode, rate=regime.rate, seed=noise_seed
-    )
+    if y_train_noisy_override is not None:
+        y_train_noisy = y_train_noisy_override.to(dtype=torch.long).cpu()
+        is_clean = y_train_noisy == y_train_clean.cpu()
+    else:
+        y_train_noisy, is_clean = inject_label_noise(
+            y_train_clean, fine_to_coarse, mode=regime.mode, rate=regime.rate, seed=noise_seed
+        )
     out_dim = _ln_out_dim(method_key, n_classes=n_classes)
     protos = build_all_prototypes(n_classes=n_classes, dtype=X_train.dtype)
     frame_2d = compute_canonical_2frame(X_train) * math.sqrt(float(math.prod(X_train.shape[1:])))
@@ -675,12 +710,22 @@ def _run_ln_worker(cfg_path: Path, c_root: Path, method_key: str, regime_key: st
         n_train=None, n_test=None, seed=cfg["noise_seed"], dtype=torch.float32, return_meta=True
     )
     n_pc = int(cfg["samples_per_class"])
+    sub_idx_t: torch.Tensor | None = None
     if n_pc < 500:
         sub_idx = build_nested_cifar100_indices(y_tr_all, samples_per_class=[n_pc], seed=cfg["noise_seed"])[n_pc]
-        X_tr = X_tr_all[torch.as_tensor(sub_idx, dtype=torch.long)]
-        y_tr = y_tr_all[torch.as_tensor(sub_idx, dtype=torch.long)]
+        sub_idx_t = torch.as_tensor(sub_idx, dtype=torch.long)
+        X_tr = X_tr_all[sub_idx_t]
+        y_tr = y_tr_all[sub_idx_t]
     else:
         X_tr, y_tr = X_tr_all, y_tr_all
+
+    y_noisy_override: torch.Tensor | None = None
+    if regime_key == "human_cifar100n":
+        c100n = load_cifar100n_human_labels()
+        if not torch.equal(c100n["clean_label"], y_tr_all.cpu()):
+            raise RuntimeError("CIFAR-100N clean_label order mismatch against canonical CIFAR-100 train labels!")
+        y_noisy_all = c100n["noisy_label"]
+        y_noisy_override = y_noisy_all[sub_idx_t] if sub_idx_t is not None else y_noisy_all
 
     res = train_and_eval_label_noise_run(
         method_key=method_key,
@@ -697,6 +742,7 @@ def _run_ln_worker(cfg_path: Path, c_root: Path, method_key: str, regime_key: st
         weight_decay=cfg["weight_decay"],
         seed=cfg["seed"],
         noise_seed=cfg["noise_seed"],
+        y_train_noisy_override=y_noisy_override,
     )
     out_p = c_root / f"{method_key}__{regime_key}.json"
     tmp_p = out_p.with_suffix(".json.tmp")
