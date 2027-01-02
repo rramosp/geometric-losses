@@ -1072,6 +1072,9 @@ def test_multimodal_models_datasets_and_all_6_experiments(tmp_path) -> None:
         "imagery_organamnist",
         "timeseries_insectsound",
         "tabular_gas_drift",
+        "imagery_bloodmnist",
+        "imagery_eurosat",
+        "imagery_insectsound_spec",
     }
     assert len(TABULAR_CORRUPTIONS) == 10
     assert len(TS_CORRUPTIONS) == 10
@@ -1188,6 +1191,9 @@ def test_wave2_imagery_and_regression_suite(tmp_path) -> None:
         "reg_imagery_smallnorb",
         "reg_ts_cmapss",
         "reg_tabular_superconduct",
+        "reg_imagery_coil100",
+        "reg_tabular_sarcos",
+        "reg_ts_benzene",
     }
     assert len(IMAGE_CORRUPTIONS) == 10
 
@@ -1286,5 +1292,79 @@ def test_wave2_imagery_and_regression_suite(tmp_path) -> None:
     }
     r_sp = run_single_reg_ablation("reg_imagery_smallnorb", "bw_combo5n_reg", 100, sp_bundle, arch_override="image_2dcnn_tiny", epochs_override=1)
     assert np.isfinite(r_sp["test_rmse"]) and r_sp["test_rmse"] >= 0.0
+
+
+def test_wave3_s1_closed_bw_loop_and_human_noise_hook() -> None:
+    import math
+
+    import numpy as np
+
+    from diffgeom import (
+        HUMAN_NOISE_REGIME,
+        NOISE_REGIME_BY_KEY,
+        build_regression_manifold_anchors,
+        compute_bures_wasserstein_matched_dist_sq,
+        compute_reg_metrics,
+        inject_target_noise,
+        run_single_reg_ablation,
+        run_single_reg_target_noise,
+        train_and_eval_label_noise_run,
+    )
+    from diffgeom.regression_suite import _targets_to_bw_spd
+
+    # 1. Exact S^1 closed SO(2)-equivariant SPD loop: det G_k(theta) == 1, 2*pi periodicity, SO(2) BW invariance
+    man = build_regression_manifold_anchors(target_dim=2, is_spherical=True, dtype=torch.float64)
+    assert man["anchors"].shape == (72, 2)
+    bw = man["bw_anchors"]  # (72, K, 2, 2)
+    det = bw[..., 0, 0] * bw[..., 1, 1] - bw[..., 0, 1] * bw[..., 1, 0]
+    assert torch.allclose(det, torch.ones_like(det), atol=1e-10)
+    assert torch.allclose(bw, bw.transpose(-1, -2), atol=1e-12)
+
+    # Exact SO(2) rotational invariance of d_BW^2(gamma(theta1), gamma(theta2)) under theta -> theta + delta
+    th1 = torch.tensor([0.1, 0.7, 2.3, 5.9], dtype=torch.float64)
+    th2 = torch.tensor([0.5, 1.4, 3.8, 0.2], dtype=torch.float64)
+    delta = 1.2345
+    u1 = torch.stack([torch.cos(th1), torch.sin(th1)], dim=-1)
+    u2 = torch.stack([torch.cos(th2), torch.sin(th2)], dim=-1)
+    u1_r = torch.stack([torch.cos(th1 + delta), torch.sin(th1 + delta)], dim=-1)
+    u2_r = torch.stack([torch.cos(th2 + delta), torch.sin(th2 + delta)], dim=-1)
+    d_orig = compute_bures_wasserstein_matched_dist_sq(_targets_to_bw_spd(u1, man), _targets_to_bw_spd(u2, man), eps=1e-12)
+    d_rot = compute_bures_wasserstein_matched_dist_sq(_targets_to_bw_spd(u1_r, man), _targets_to_bw_spd(u2_r, man), eps=1e-12)
+    assert torch.allclose(d_orig, d_rot, atol=1e-8)
+
+    # Exact 2*pi continuity at the 0 == 2*pi branch cut
+    u_lo = torch.tensor([[math.cos(-1e-4), math.sin(-1e-4)]], dtype=torch.float64)
+    u_hi = torch.tensor([[math.cos(1e-4), math.sin(1e-4)]], dtype=torch.float64)
+    assert (_targets_to_bw_spd(u_lo, man) - _targets_to_bw_spd(u_hi, man)).abs().max().item() < 1e-3
+
+    # 2. S^1 circular target noise & 1-epoch COIL-100 ablation + target-noise smoke
+    y_s1 = torch.nn.functional.normalize(torch.randn(48, 2), p=2, dim=-1)
+    yn_h, _ = inject_target_noise(y_s1, "heavy", 0.30, is_spherical=True, seed=7)
+    yn_a, _ = inject_target_noise(y_s1, "asym", 0.30, is_spherical=True, seed=7)
+    assert torch.allclose(yn_h.norm(dim=-1), torch.ones(48), atol=1e-5)
+    assert torch.allclose(yn_a.norm(dim=-1), torch.ones(48), atol=1e-5)
+    assert compute_reg_metrics(y_s1, -y_s1, is_spherical=True)["ang_err_deg"] > 179.9
+
+    X_c = torch.randn(48, 3, 32, 32)
+    coil_b = {
+        "X_train": X_c, "y_train": y_s1, "X_test": X_c[:16], "y_test": y_s1[:16],
+        "y_mean": torch.zeros(2), "y_std": torch.ones(2),
+    }
+    r_c1 = run_single_reg_ablation("reg_imagery_coil100", "bw_combo5n_reg", 100, coil_b, arch_override="image_2dcnn_tiny", epochs_override=1)
+    assert np.isfinite(r_c1["test_rmse"]) and 0.0 <= r_c1["test_ang_deg"] <= 180.0
+    r_cn = run_single_reg_target_noise("reg_imagery_coil100", "huber_bw_flat", "asym_30", coil_b, arch_override="image_2dcnn_tiny", epochs_override=2)
+    assert np.isfinite(r_cn["final_test_rmse"])
+
+    # 3. CIFAR-100N human_cifar100n regime registration & override hook
+    assert HUMAN_NOISE_REGIME.key in NOISE_REGIME_BY_KEY
+    X_ln = torch.randn(32, 3, 32, 32)
+    y_cl = torch.arange(32, dtype=torch.long) % 4
+    y_no = (y_cl + torch.tensor([1 if i % 2 == 0 else 0 for i in range(32)])) % 4
+    r_hu = train_and_eval_label_noise_run(
+        "ce_bw_flat", "human_cifar100n", X_ln, y_cl, X_ln[:12], y_cl[:12],
+        fine_to_coarse=torch.tensor([0, 0, 1, 1]), channels=(8, 16, 16), epochs=1,
+        batch_size=16, checkpoint_epochs=(1,), y_train_noisy_override=y_no,
+    )
+    assert abs(r_hu["actual_noise_rate"] - 0.5) < 1e-6 and np.isfinite(r_hu["final_loss"])
 
 
